@@ -221,14 +221,23 @@ def _wrap_jitter_buffer(receiver, on_frame) -> None:
 
     original_add = jb.add
 
-    def add(packet):
-        pli_flag, encoded_frame = original_add(packet)
-        if encoded_frame is not None:
-            try:
-                on_frame(encoded_frame)
-            except Exception:
-                logger.exception("RTP forwarder on_frame callback raised")
-        return pli_flag, encoded_frame
+    # aiortc's receiver passes retransmitted=<bool> (newer aiortc); older
+    # aiortc calls add(packet) and its JitterBuffer takes no such arg.
+    # Accept it either way and forward it only when the original takes it.
+    def add(packet, retransmitted=False):
+        try:
+            pli_flag, encoded_frames = original_add(packet, retransmitted=retransmitted)
+        except TypeError:
+            pli_flag, encoded_frames = original_add(packet)
+        if encoded_frames is not None:
+            # Newer aiortc returns a list of frames; older returns one frame.
+            frames = encoded_frames if isinstance(encoded_frames, list) else [encoded_frames]
+            for frame in frames:
+                try:
+                    on_frame(frame)
+                except Exception:
+                    logger.exception("RTP forwarder on_frame callback raised")
+        return pli_flag, encoded_frames
 
     jb.add = add  # type: ignore[method-assign]
     jb._birdfy_tapped = True  # type: ignore[attr-defined]
