@@ -221,6 +221,9 @@ async def connect_and_stream(
     """
     config = _make_ice_config(ticket)
     pc = RTCPeerConnection(configuration=config)
+    # Background tasks tied to this session; cancelled in the finally below so
+    # they don't keep running (and keep sending RTCP) after a reconnect.
+    session_tasks: list[asyncio.Task] = []
     ffmpeg_state: dict = {"proc": None, "size": None}
 
     # Tell aiortc we want to receive video (and audio if camera sends it).
@@ -322,8 +325,9 @@ async def connect_and_stream(
                 # re-requests still-missing seqs until they arrive. See
                 # _aiortc_media_patches.py for the full rationale.
                 _aiortc_media_patches.attach_periodic_renack(receiver)
-                # Still nudge the camera for an early keyframe.
-                asyncio.ensure_future(_pli_nudger(pc))
+                # Keep nudging the camera for keyframes (PLI + FIR every 2s)
+                # for the life of this session, as production has since 2026-06.
+                session_tasks.append(asyncio.ensure_future(_pli_nudger(pc)))
         else:
             asyncio.ensure_future(_drain(track))
 
@@ -541,7 +545,15 @@ async def connect_and_stream(
                     else:
                         sdp = msg.get("sdp")
 
-                    if sdp:
+                    if sdp and _is_repeat_answer(pc, sdp):
+                        # The camera re-sends its answer mid-session (seen from
+                        # 2026-12; same ICE credentials). Applying it again raises
+                        # InvalidStateError and used to tear down a working stream.
+                        logger.info(
+                            "Ignoring repeated SDP_ANSWER (same ICE session, signaling state %s)",
+                            pc.signalingState,
+                        )
+                    elif sdp:
                         await pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type="answer")
                         )
@@ -616,6 +628,8 @@ async def connect_and_stream(
     finally:
         if heartbeat_task is not None:
             heartbeat_task.cancel()
+        for task in session_tasks:
+            task.cancel()
         # Stop any periodic re-NACK loops attached to this pc's video receivers
         # so they don't leak across reconnects.
         for transceiver in pc.getTransceivers():
@@ -683,6 +697,29 @@ async def _stream_video(track, rtsp_output: str, state: dict, pc=None):
         if pli_task is not None and not pli_task.done():
             pli_task.cancel()
         _kill_ffmpeg(state)
+
+
+def _ice_ufrag(sdp: str | None) -> str | None:
+    """First a=ice-ufrag value in an SDP, or None."""
+    for line in (sdp or "").splitlines():
+        line = line.strip()
+        if line.startswith("a=ice-ufrag:"):
+            return line.split(":", 1)[1]
+    return None
+
+
+def _is_repeat_answer(pc, sdp: str) -> bool:
+    """True if `sdp` repeats the answer already applied to `pc`.
+
+    Only once an answer is in place (signaling state no longer
+    have-local-offer) and only when the ICE ufrag matches: a different ufrag
+    means the camera started a new session, which still ends this one.
+    """
+    if pc.signalingState == "have-local-offer":
+        return False
+    current = pc.remoteDescription
+    ufrag = _ice_ufrag(sdp)
+    return current is not None and ufrag is not None and ufrag == _ice_ufrag(current.sdp)
 
 
 def _rtcp_payload(packet):

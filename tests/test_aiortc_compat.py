@@ -127,3 +127,28 @@ def test_rtcp_payload_matches_installed_aiortc(monkeypatch):
     assert wc._rtcp_payload("pkt") == ["pkt"]
     monkeypatch.setattr(wc, "_SEND_RTCP_TAKES_LIST", False)
     assert wc._rtcp_payload("pkt") == "pkt"
+
+
+def _pc(state, remote_sdp):
+    remote = types.SimpleNamespace(sdp=remote_sdp) if remote_sdp is not None else None
+    return types.SimpleNamespace(signalingState=state, remoteDescription=remote)
+
+
+_SDP_A = "v=0\r\na=ice-ufrag:abcd\r\na=ice-pwd:x\r\n"
+_SDP_B = "v=0\r\na=ice-ufrag:wxyz\r\na=ice-pwd:y\r\n"
+
+
+def test_repeat_answer_same_ufrag_is_ignored():
+    assert wc._is_repeat_answer(_pc("stable", _SDP_A), _SDP_A) is True
+
+
+def test_first_answer_is_applied():
+    assert wc._is_repeat_answer(_pc("have-local-offer", None), _SDP_A) is False
+
+
+def test_new_session_answer_is_not_ignored():
+    assert wc._is_repeat_answer(_pc("stable", _SDP_A), _SDP_B) is False
+
+
+def test_answer_without_ufrag_is_not_ignored():
+    assert wc._is_repeat_answer(_pc("stable", _SDP_A), "v=0\r\n") is False
