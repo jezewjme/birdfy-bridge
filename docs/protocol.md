@@ -36,7 +36,7 @@ The dashed edges are the load-bearing oddities: the decoder is bypassed (it can'
 
 ## Session lifecycle (connect / backoff / mode)
 
-`main()` runs one camera session per loop iteration. Sessions drop every few minutes (camera sleep/wake) — that's normal, not an error. This is the control flow around each `run_once()`:
+`main()` runs one camera session per loop iteration. A healthy session runs for many minutes; it ends when the camera sleeps, stops answering ICE keepalives (the bridge notices within ~30 s and reconnects), or starts a new session. The camera may re-send its SDP answer mid-session; the bridge ignores a repeat with the same ICE credentials. This is the control flow around each `run_once()`:
 
 ```mermaid
 flowchart TD

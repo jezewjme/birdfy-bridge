@@ -224,6 +224,10 @@ async def connect_and_stream(
     # Background tasks tied to this session; cancelled in the finally below so
     # they don't keep running (and keep sending RTCP) after a reconnect.
     session_tasks: list[asyncio.Task] = []
+    # Set when the peer connection fails or closes. The WS loop below only looks
+    # at connectionState when a message arrives, and the camera sends almost none
+    # after its answer, so without this a dead session could hang for minutes.
+    pc_ended = asyncio.Event()
     ffmpeg_state: dict = {"proc": None, "size": None}
 
     # Tell aiortc we want to receive video (and audio if camera sends it).
@@ -326,7 +330,7 @@ async def connect_and_stream(
                 # _aiortc_media_patches.py for the full rationale.
                 _aiortc_media_patches.attach_periodic_renack(receiver)
                 # Keep nudging the camera for keyframes (PLI + FIR every 2s)
-                # for the life of this session, as production has since 2026-06.
+                # for the life of this session, as production has since 2026-05.
                 session_tasks.append(asyncio.ensure_future(_pli_nudger(pc)))
         else:
             asyncio.ensure_future(_drain(track))
@@ -356,6 +360,8 @@ async def connect_and_stream(
             sctp_port,
             sctp_transport,
         )
+        if pc.connectionState in ("failed", "closed"):
+            pc_ended.set()
 
     @pc.on("iceconnectionstatechange")
     async def _ice_state():
@@ -440,6 +446,13 @@ async def connect_and_stream(
                     logger.warning("No SDP_ANSWER within 12s — closing WS to retry with fresh ticket")
                     await ws.close()
 
+            async def _pc_end_watchdog():
+                await pc_ended.wait()
+                logger.warning(
+                    "WebRTC %s — closing WS so main() reconnects", pc.connectionState
+                )
+                await ws.close()
+
             def _make_candidate_msg(cand: dict) -> dict:
                 return _ice_candidate_msg(
                     candidate_line=cand["candidate"],
@@ -492,6 +505,7 @@ async def connect_and_stream(
 
             asyncio.ensure_future(_peer_in_watchdog())
             asyncio.ensure_future(_answer_watchdog())
+            session_tasks.append(asyncio.ensure_future(_pc_end_watchdog()))
             heartbeat_task = asyncio.ensure_future(_ice_heartbeat())
 
             async for raw in ws:

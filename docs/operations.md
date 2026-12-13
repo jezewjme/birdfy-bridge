@@ -3,7 +3,7 @@
 ## Limitations and caveats
 
 - **KVS WebRTC path (not implemented)**: `onAddx: false` devices (some newer outdoor cameras) use AWS Kinesis Video Streams. The bridge exits with an error for these. Contributions welcome.
-- **Initial keyframe latency**: After the data channel opens, the camera takes a few seconds to send the first keyframe. The bridge sends RTCP PLI/FIR to nudge it, but the first decodable frame still lags connection by a few seconds.
+- **Keyframe requests**: For the whole session the bridge sends RTCP PLI + FIR every 2 s, so the camera emits a keyframe about every 2 s. The first one typically arrives well under a second after the data channel opens, and a lost keyframe is replaced quickly, at the cost of extra bandwidth.
 - **Token refresh is best-effort**: On token expiry the bridge attempts a `refreshToken`-based renewal before falling back to a full re-login (which is what triggers Netvue's "new device logged in" email). The exact refresh endpoint isn't confirmed from packet captures, so the renewal tries a few plausible request shapes — the full login backstops it. Disable with `NVS_NO_TOKEN_REFRESH=1`.
 - **Audio is POSIX-only**: The camera's PCMU (G.711 µ-law) audio track is muxed into the RTSP output with `-c:a copy` (no re-encode). Requires a POSIX host (uses `pass_fds`); degrades to video-only on other platforms. Disable with `BIRDFY_AUDIO=0`.
 - **Healthcheck grace window**: The container healthcheck verifies the `birdfy` path is actively publishing, with a grace window to tolerate normal reconnects — a dead stream takes up to ~5 minutes to surface as unhealthy (see [Container healthcheck](#container-healthcheck)).
