@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] — RELEASE_DATE
+## [0.2.0] — 2026-12-13
 
 Everything merged since 0.1.0, now in a published image (`:latest` had stayed on
 0.1.0, see #23).
@@ -41,7 +41,9 @@ Everything merged since 0.1.0, now in a published image (`:latest` had stayed on
   follows whatever rate the camera sends. `BIRDFY_VIDEO_TIMESTAMPS=cfr` restores
   the old behaviour. ffmpeg also no longer holds video back for up to 10 s
   waiting for the camera's unevenly arriving audio (`BIRDFY_MAX_INTERLEAVE_MS`,
-  default 500 ms). Live: about 2 s behind real time, down from about 2 minutes.
+  default 500 ms), and lost audio packets are filled with silence so the audio
+  clock can't fall behind and slowly drag video with it (it crept ~6 s/hour).
+  Live: about 1-2 s behind real time with no drift, down from about 2 minutes.
 - **Works with aiortc 1.17 and aioice 0.13+** (#24, thanks @MichaelCook). A fresh
   build pulled versions whose internal API changed, and the first RTP packet or
   ICE datagram crashed the session. The patches now pass arguments through and
