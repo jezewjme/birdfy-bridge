@@ -39,7 +39,9 @@ Everything merged since 0.1.0, now in a published image (`:latest` had stayed on
   2 minutes behind and ~7% of frames were dropped. Video is now stamped with the
   camera's own RTP clock (`BIRDFY_VIDEO_TIMESTAMPS=camera`, the default) and
   follows whatever rate the camera sends. `BIRDFY_VIDEO_TIMESTAMPS=cfr` restores
-  the old behaviour.
+  the old behaviour. ffmpeg also no longer holds video back for up to 10 s
+  waiting for the camera's unevenly arriving audio (`BIRDFY_MAX_INTERLEAVE_MS`,
+  default 500 ms). Live: about 2 s behind real time, down from about 2 minutes.
 - **Works with aiortc 1.17 and aioice 0.13+** (#24, thanks @MichaelCook). A fresh
   build pulled versions whose internal API changed, and the first RTP packet or
   ICE datagram crashed the session. The patches now pass arguments through and
