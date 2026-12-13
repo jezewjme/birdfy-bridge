@@ -31,6 +31,13 @@ class _FakePopen:
         self.stdin = None
 
 
+@pytest.fixture(autouse=True)
+def _cfr_mode(monkeypatch):
+    """These tests cover the fixed-rate (setts) path; camera mode is in test_video_timestamps."""
+    monkeypatch.setenv("BIRDFY_VIDEO_TIMESTAMPS", "cfr")
+    monkeypatch.setattr(_rtp_forwarder, "VIDEO_TIMESTAMPS", "cfr")
+
+
 @pytest.fixture
 def capture_popen(monkeypatch):
     _FakePopen.last_cmd = None

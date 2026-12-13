@@ -19,7 +19,8 @@ All configuration is via environment variables (set them in `.env` for the bundl
 | `NVS_NO_TOKEN_CACHE`       | No | Set to disable token caching and always do a fresh login. |
 | `NVS_NO_TOKEN_REFRESH`     | No | Set to disable the `refreshToken`-based renewal on token expiry (falls straight back to a full login). |
 | `BIRDFY_AUDIO`             | No | `0` to disable PCMU audio passthrough (video-only). Default on. POSIX-only; auto-disables elsewhere. |
-| `BIRDFY_FRAME_RATE`        | No | Constant frame rate the copied stream is stamped at via `setts` (default: `8.6`, the measured delivered rate; fractional values OK). Must match the real delivered rate: too high trips Frigate's fps-cap, and any mismatch drifts video against the audio sample clock. See [Stream timestamps](protocol.md#stream-timestamps-broken-timing--frigate-fps-cap-kill--av-drift). |
+| `BIRDFY_VIDEO_TIMESTAMPS`  | No | `camera` (default): stamp each video frame with the camera's own RTP clock, so the stream follows whatever rate the camera really sends and stays near live. `cfr`: the pre-0.2.0 behaviour, a fixed `BIRDFY_FRAME_RATE`. |
+| `BIRDFY_FRAME_RATE`        | No | Only used with `BIRDFY_VIDEO_TIMESTAMPS=cfr`: the constant rate the video is stamped at via `setts` (default: `8.6`; fractional values OK). It must then match the camera's real delivered rate, or frames back up (latency, drops) or A/V drifts. In the default `camera` mode it only sets the step used across a timestamp discontinuity. |
 | `BIRDFY_JITTER_CAPACITY`   | No | aiortc video jitter buffer size, power of 2 (default: `2048`). Widened to fit large keyframes. |
 | `BIRDFY_RTP_HISTORY_SIZE`  | No | NACK missing-packet tracking window (default: `1024`). |
 | `BIRDFY_NACK_INTERVAL_MS`  | No | Periodic re-NACK interval in ms (default: `30`; `0` disables re-NACK). |

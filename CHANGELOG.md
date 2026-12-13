@@ -33,6 +33,13 @@ Everything merged since 0.1.0, now in a published image (`:latest` had stayed on
   protocol pages.
 
 ### Fixed
+- **The stream no longer falls minutes behind live.** Video used a fixed
+  `BIRDFY_FRAME_RATE` (8.6). When the camera sent faster (about 9.2 fps in
+  December), ffmpeg's input and the bridge's queue filled: the feed ran about
+  2 minutes behind and ~7% of frames were dropped. Video is now stamped with the
+  camera's own RTP clock (`BIRDFY_VIDEO_TIMESTAMPS=camera`, the default) and
+  follows whatever rate the camera sends. `BIRDFY_VIDEO_TIMESTAMPS=cfr` restores
+  the old behaviour.
 - **Works with aiortc 1.17 and aioice 0.13+** (#24, thanks @MichaelCook). A fresh
   build pulled versions whose internal API changed, and the first RTP packet or
   ICE datagram crashed the session. The patches now pass arguments through and
