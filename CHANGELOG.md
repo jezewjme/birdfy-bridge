@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `compose.yaml` now uses the published image `ghcr.io/jezewjme/birdfy-bridge:latest`
+  instead of building from source (swap in `build: .` to build locally).
+- Docs brought up to date with 0.2.0: camera-clock timestamps, latency, audio gap
+  fill, one bridge per account, MQTT settings in `.env.example`.
+
 ## [0.2.0] — 2026-12-13
 
 Everything merged since 0.1.0, now in a published image (`:latest` had stayed on

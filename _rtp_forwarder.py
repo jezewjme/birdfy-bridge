@@ -49,6 +49,11 @@ logger = logging.getLogger(__name__)
 # H264 Annex B start code. h264_depayload always emits 4-byte start codes.
 _START_CODE = b"\x00\x00\x00\x01"
 
+# NOTE: since 0.2.0 the default BIRDFY_VIDEO_TIMESTAMPS=camera stamps each frame
+# with the camera's own RTP clock (see VIDEO_TIMESTAMPS below), so FRAME_RATE only
+# matters in the `cfr` fallback, plus as the step across a timestamp
+# discontinuity. The notes below describe the `cfr` mode.
+#
 # The constant frame rate we stamp the copied stream at via `-bsf:v setts`
 # (tick = round(90000/FRAME_RATE), see SETTS_TICK), and the demuxer's fps seed.
 # A *float* on purpose — the camera's real rate is fractional (~8.6), and the
@@ -401,14 +406,18 @@ def _start_ffmpeg(rtsp_output: str, audio_read_fd: int | None = None) -> subproc
         video stream" and crash-loop. Rejected — the video PTS origin MUST be ~0 to
         match audio's sample-clock-from-0 origin.
 
-    Current: -bsf:v setts assigns constant-rate, strictly-monotonic timestamps on
+    cfr mode (BIRDFY_VIDEO_TIMESTAMPS=cfr, the pre-0.2.0 default): -bsf:v setts assigns constant-rate, strictly-monotonic timestamps on
     the copied stream starting at PTS 0, in RTP's native 90 kHz timebase
     (setts=pts=N*K:dts=N*K:time_base=1/90000, K = 90000/FRAME_RATE). Frame N is at
     N/FRAME_RATE s — monotonic regardless of arrival order, no decode, and crucially
     origin-0 so audio and video line up at the start. The camera has no B-frames
     (only SLICE/IDR NALs) so PTS==DTS.
 
-    Caveat (A/V drift): a fixed CFR labels every frame 1/FRAME_RATE apart, while
+    Default since 0.2.0 (camera mode): no setts; video arrives as MPEG-TS already
+    stamped with the camera's RTP timestamps (see _TsVideoWriter), so it follows
+    the camera's real rate. The cfr caveat below does not apply to it.
+
+    Caveat (A/V drift, cfr mode): a fixed CFR labels every frame 1/FRAME_RATE apart, while
     audio rides its true 8 kHz sample clock. If FRAME_RATE != the camera's real
     delivered rate (~8.6 fps measured, autoBitrate-driven), the video media clock
     runs fast/slow vs audio and the two drift apart over a long session. The fix is

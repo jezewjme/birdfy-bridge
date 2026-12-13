@@ -1,7 +1,8 @@
 services:
   birdfy-bridge:
-    build: .
-    image: birdfy-bridge:latest
+    # Prebuilt multi-arch image from GitHub releases. To build from source,
+    # replace this line with `build: .` and run `docker compose up --build -d`.
+    image: ghcr.io/jezewjme/birdfy-bridge:latest
     container_name: birdfy-bridge
     restart: unless-stopped
     env_file:
