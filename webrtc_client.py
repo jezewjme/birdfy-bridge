@@ -221,6 +221,13 @@ async def connect_and_stream(
     """
     config = _make_ice_config(ticket)
     pc = RTCPeerConnection(configuration=config)
+    # Background tasks tied to this session; cancelled in the finally below so
+    # they don't keep running (and keep sending RTCP) after a reconnect.
+    session_tasks: list[asyncio.Task] = []
+    # Set when the peer connection fails or closes. The WS loop below only looks
+    # at connectionState when a message arrives, and the camera sends almost none
+    # after its answer, so without this a dead session could hang for minutes.
+    pc_ended = asyncio.Event()
     ffmpeg_state: dict = {"proc": None, "size": None}
 
     # Tell aiortc we want to receive video (and audio if camera sends it).
@@ -322,8 +329,9 @@ async def connect_and_stream(
                 # re-requests still-missing seqs until they arrive. See
                 # _aiortc_media_patches.py for the full rationale.
                 _aiortc_media_patches.attach_periodic_renack(receiver)
-                # Still nudge the camera for an early keyframe.
-                asyncio.ensure_future(_pli_nudger(pc))
+                # Keep nudging the camera for keyframes (PLI + FIR every 2s)
+                # for the life of this session, as production has since 2026-05.
+                session_tasks.append(asyncio.ensure_future(_pli_nudger(pc)))
         else:
             asyncio.ensure_future(_drain(track))
 
@@ -352,6 +360,8 @@ async def connect_and_stream(
             sctp_port,
             sctp_transport,
         )
+        if pc.connectionState in ("failed", "closed"):
+            pc_ended.set()
 
     @pc.on("iceconnectionstatechange")
     async def _ice_state():
@@ -436,6 +446,13 @@ async def connect_and_stream(
                     logger.warning("No SDP_ANSWER within 12s — closing WS to retry with fresh ticket")
                     await ws.close()
 
+            async def _pc_end_watchdog():
+                await pc_ended.wait()
+                logger.warning(
+                    "WebRTC %s — closing WS so main() reconnects", pc.connectionState
+                )
+                await ws.close()
+
             def _make_candidate_msg(cand: dict) -> dict:
                 return _ice_candidate_msg(
                     candidate_line=cand["candidate"],
@@ -488,6 +505,7 @@ async def connect_and_stream(
 
             asyncio.ensure_future(_peer_in_watchdog())
             asyncio.ensure_future(_answer_watchdog())
+            session_tasks.append(asyncio.ensure_future(_pc_end_watchdog()))
             heartbeat_task = asyncio.ensure_future(_ice_heartbeat())
 
             async for raw in ws:
@@ -541,7 +559,27 @@ async def connect_and_stream(
                     else:
                         sdp = msg.get("sdp")
 
-                    if sdp:
+                    if sdp and _is_repeat_answer(pc, sdp):
+                        # The camera re-sends its answer mid-session (seen from
+                        # 2026-12; same ICE credentials). Applying it again raises
+                        # InvalidStateError and used to tear down a working stream.
+                        logger.info(
+                            "Ignoring repeated SDP_ANSWER (same ICE session, signaling state %s)",
+                            pc.signalingState,
+                        )
+                    elif sdp:
+                        if pc.signalingState != "have-local-offer":
+                            # Not a repeat of ours: a different ICE session (another
+                            # viewer on the account, or the camera restarted). Applying
+                            # it raises and ends this session, as before.
+                            current = pc.remoteDescription
+                            logger.warning(
+                                "SDP_ANSWER for a different ICE session (ufrag %s, ours %s) "
+                                "in signaling state %s — another viewer on this account?",
+                                _ice_ufrag(sdp),
+                                _ice_ufrag(current.sdp) if current else None,
+                                pc.signalingState,
+                            )
                         await pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type="answer")
                         )
@@ -616,6 +654,8 @@ async def connect_and_stream(
     finally:
         if heartbeat_task is not None:
             heartbeat_task.cancel()
+        for task in session_tasks:
+            task.cancel()
         # Stop any periodic re-NACK loops attached to this pc's video receivers
         # so they don't leak across reconnects.
         for transceiver in pc.getTransceivers():
@@ -685,6 +725,54 @@ async def _stream_video(track, rtsp_output: str, state: dict, pc=None):
         _kill_ffmpeg(state)
 
 
+def _ice_ufrag(sdp: str | None) -> str | None:
+    """First a=ice-ufrag value in an SDP, or None."""
+    for line in (sdp or "").splitlines():
+        line = line.strip()
+        if line.startswith("a=ice-ufrag:"):
+            return line.split(":", 1)[1]
+    return None
+
+
+def _is_repeat_answer(pc, sdp: str) -> bool:
+    """True if `sdp` repeats the answer already applied to `pc`.
+
+    Only once an answer is in place (signaling state no longer
+    have-local-offer) and only when the ICE ufrag matches: a different ufrag
+    means the camera started a new session, which still ends this one.
+    """
+    if pc.signalingState == "have-local-offer":
+        return False
+    current = pc.remoteDescription
+    ufrag = _ice_ufrag(sdp)
+    return current is not None and ufrag is not None and ufrag == _ice_ufrag(current.sdp)
+
+
+def _rtcp_payload(packet):
+    """Shape one RTCP packet for RTCRtpReceiver._send_rtcp on this aiortc.
+
+    aiortc <= 1.16 takes a single packet; 1.17 takes a list of packets. Passing
+    the wrong one fails inside the nudger's try/except, so FIR would silently
+    stop being sent. Checked once, from the signature, not by trial calls.
+    """
+    return [packet] if _SEND_RTCP_TAKES_LIST else packet
+
+
+def _send_rtcp_takes_list() -> bool:
+    import inspect
+
+    from aiortc.rtcrtpreceiver import RTCRtpReceiver
+
+    try:
+        params = list(inspect.signature(RTCRtpReceiver._send_rtcp).parameters)
+    except (TypeError, ValueError):
+        return False
+    return len(params) > 1 and params[1] == "packets"
+
+
+_SEND_RTCP_TAKES_LIST = _send_rtcp_takes_list()
+
+
 async def _pli_nudger(pc):
     """Send RTCP PLI **and** FIR to the video sender every 2s until cancelled.
 
@@ -733,7 +821,7 @@ async def _pli_nudger(pc):
                                 media_ssrc=0,  # RFC 5104: SHOULD be 0 for FIR
                                 fci=fci,
                             )
-                            await receiver._send_rtcp(fir)
+                            await receiver._send_rtcp(_rtcp_payload(fir))
                             logger.debug(f"Sent FIR seq={fir_seq} for video ssrc={ssrc}")
                         except Exception as e:
                             logger.debug(f"FIR send failed for ssrc={ssrc}: {e}")

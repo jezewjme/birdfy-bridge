@@ -1,8 +1,13 @@
-# Pin aiortc to a tested minor range — webrtc_client.py reaches into
-# RTCSctpTransport internals (_outbound_streams_count, _inbound_streams_max)
-# that may move between minor versions. 1.14 is the version validated against
-# the live camera.
-aiortc>=1.14.0,<2.0
+# aiortc/aioice are pinned to the pair verified against a live camera.
+# The runtime patches reach into private internals (JitterBuffer.add,
+# RTCRtpReceiver._send_rtcp/__active_ssrc, RTCSctpTransport stream counts,
+# aioice Connection.request_received) that change between minor versions: the
+# old loose aiortc>=1.14,<2.0 let a rebuild pull 1.17 and broke streaming.
+# Live-verified 2026-12-12: aiortc 1.17.2 + aioice 0.15.1. The patches also
+# still work with aiortc 1.15 + aioice 0.10 (tests cover both API shapes).
+# Bump only after a live-camera test, not on CI alone.
+aiortc>=1.17.2,<1.18
+aioice>=0.15.1,<0.16
 aiohttp>=3.14.1,<4.0
 # websockets renamed extra_headers -> additional_headers in 14.0 (and removed
 # the old name). webrtc_client._ws_header_kwargs() now detects which name the

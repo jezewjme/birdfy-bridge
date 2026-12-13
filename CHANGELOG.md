@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-13
+
+Everything merged since 0.1.0, now in a published image (`:latest` had stayed on
+0.1.0, see #23).
+
+### Added
+- **Home Assistant control and sensors over MQTT** (optional, `MQTT_HOST`).
+  Auto-discovered device with a **Mode** select (`always_on` / `auto` / `off`)
+  and battery, online, awake and charging sensors. See
+  [docs/home-assistant.md](docs/home-assistant.md).
+- **Modes.** `auto` respects the camera's sleep/offline windows instead of
+  churning reconnects; `off` pauses streaming. `BIRDFY_MODE` seeds the first
+  boot.
+- **Offline back-off.** Before each session the bridge reads the camera's state
+  and, if it is offline or asleep, skips the WebRTC handshake and backs off.
+- **Sensor polling** in `off` mode (`BIRDFY_OFF_POLL_SECONDS`,
+  `BIRDFY_OFF_POLL_INITIAL_SECONDS`) and during live sessions
+  (`BIRDFY_SESSION_STATE_POLL_SECONDS`), so HA sensors don't go stale.
+- `BIRDFY_STUB_VIDEO_DECODE` (default on): skip aiortc's H264 decoder, which the
+  `-c copy` passthrough never uses.
+- `BIRDFY_FORWARD_QUEUE`: depth of the frame queue between the receiver and
+  ffmpeg.
+- Docs split into configuration, Frigate, Home Assistant, operations and
+  protocol pages.
+
+### Fixed
+- **The stream no longer falls minutes behind live.** Video used a fixed
+  `BIRDFY_FRAME_RATE` (8.6). When the camera sent faster (about 9.2 fps in
+  December), ffmpeg's input and the bridge's queue filled: the feed ran about
+  2 minutes behind and ~7% of frames were dropped. Video is now stamped with the
+  camera's own RTP clock (`BIRDFY_VIDEO_TIMESTAMPS=camera`, the default) and
+  follows whatever rate the camera sends. `BIRDFY_VIDEO_TIMESTAMPS=cfr` restores
+  the old behaviour. ffmpeg also no longer holds video back for up to 10 s
+  waiting for the camera's unevenly arriving audio (`BIRDFY_MAX_INTERLEAVE_MS`,
+  default 500 ms), and lost audio packets are filled with silence so the audio
+  clock can't fall behind and slowly drag video with it (it crept ~6 s/hour).
+  Live: about 1-2 s behind real time with no drift, down from about 2 minutes.
+- **Works with aiortc 1.17 and aioice 0.13+** (#24, thanks @MichaelCook). A fresh
+  build pulled versions whose internal API changed, and the first RTP packet or
+  ICE datagram crashed the session. The patches now pass arguments through and
+  accept both the old and new shapes. aiortc/aioice are pinned to the versions
+  verified against a live camera.
+- **FIR keyframe requests silently failed** on aiortc 1.17 (`_send_rtcp` now
+  takes a list).
+- **A dead session no longer hangs.** When the WebRTC connection fails or closes
+  the bridge reconnects at once, instead of waiting for the next signaling
+  message (minutes) or a healthcheck restart.
+- The PLI/FIR keyframe nudger no longer keeps running after its session ends.
+- A repeated SDP answer for the current session is ignored instead of tearing
+  the stream down; an answer for a different session is logged with both ICE
+  ufrags (usually a second viewer on the same account).
+- websockets 14+ (`additional_headers`) supported alongside the old name.
+
+
 ### Changed (timestamps)
 - **Reduced A/V drift by recalibrating `BIRDFY_FRAME_RATE` to the measured rate.**
   Video is stamped at a fixed `FRAME_RATE` CFR (origin-0 `setts`) while audio rides
@@ -22,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0, and the billion-second origin gap makes Frigate's reader find no video stream
   and crash-loop (observed live, reverted). Video stays on origin-0 `setts`.
 
-### Added
+### Added (persistence)
 - **Mode persists across container restarts.** The chosen mode (`always_on` /
   `auto` / `off`) is written to `BIRDFY_STATE_DIR/.birdfy_mode` (the same persisted
   volume as the auth token) and restored at boot, so a restart no longer reverts to
@@ -30,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only seeds the first-ever boot (delete the file to let a changed `BIRDFY_MODE`
   apply again). Works even when MQTT is disabled.
 
-### Fixed
+### Fixed (healthcheck)
 - **Container restart loop in `off` mode.** In `off` mode the bridge
   intentionally never publishes, so the healthcheck's publish check expired its
   grace window and reported UNHEALTHY, making Docker restart a healthy container.
