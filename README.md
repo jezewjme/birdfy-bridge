@@ -6,7 +6,7 @@ An interoperability tool that converts a Birdfy / Netvue camera's WebRTC stream 
 
 ## Status
 
-**Working** — the Birdfy Feeder Bamboo streams reliably into Frigate over RTSP via the bundled MediaMTX. The WebRTC handshake, keyframe recovery, and timestamp handling are all confirmed against live captures. Known rough edges are listed under [Limitations and caveats](docs/operations.md#limitations-and-caveats).
+**Working** — the Birdfy Feeder Bamboo streams reliably into Frigate over RTSP via the bundled MediaMTX, about 1–2 s behind live. The WebRTC handshake, keyframe recovery, and timestamp handling are all confirmed against live captures and multi-hour soak runs. Known rough edges are listed under [Limitations and caveats](docs/operations.md#limitations-and-caveats).
 
 ## Supported cameras
 
@@ -17,13 +17,15 @@ An interoperability tool that converts a Birdfy / Netvue camera's WebRTC stream 
 ## Quick start (Docker)
 
 ```bash
-git clone https://github.com/<owner>/birdfy-bridge.git
+git clone https://github.com/jezewjme/birdfy-bridge.git
 cd birdfy-bridge
 cp .env.example .env
 # edit .env with your BIRDFY_EMAIL, BIRDFY_PASSWORD, DEVICE_ID
-docker compose up --build -d
+docker compose up -d        # pulls ghcr.io/jezewjme/birdfy-bridge:latest
 docker compose logs -f
 ```
+
+Prebuilt images for amd64 and arm64 are published on every release: `ghcr.io/jezewjme/birdfy-bridge:latest` or a pinned `:vX.Y.Z` (see [Releases](https://github.com/jezewjme/birdfy-bridge/releases)). To build from source instead, swap the `image:` line in `compose.yaml` for `build: .` and run `docker compose up --build -d`.
 
 Then point any RTSP client at `rtsp://<docker-host>:8554/birdfy` (VLC: Media → Open Network Stream).
 
@@ -73,15 +75,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 ## Dependencies
 
 ### Python (`requirements.txt`)
-- `aiortc` — WebRTC library (handles SDP, ICE, H264 depayload). Patched at runtime; see [RTP receive-path quirks](docs/protocol.md#rtp-receive-path-quirks).
+- `aiortc` / `aioice` — WebRTC library (handles SDP, ICE, H264 depayload). Patched at runtime and therefore **pinned** to the versions verified against a live camera; see [RTP receive-path quirks](docs/protocol.md#rtp-receive-path-quirks).
 - `aiohttp` — async HTTP for API calls
 - `websockets` — WebSocket client for signaling. Works on both the legacy (`<14`) and modern asyncio (`>=14`) APIs — the `extra_headers`→`additional_headers` rename is handled at runtime, so the version is unpinned across that boundary.
 - `aiomqtt` — optional; only used when `MQTT_HOST` is set (see [Home Assistant control & sensors](docs/home-assistant.md)).
-- `av`, `numpy` — pulled in by aiortc (we don't decode video ourselves; the decoder is stubbed to a no-op)
+- `av` (PyAV) — wraps each video frame in MPEG-TS with the camera's own timestamp for ffmpeg (we don't decode video; aiortc's decoder is stubbed to a no-op)
+- `numpy` — required by aiortc
 
 ### System (Docker image installs these)
 - `ffmpeg` — H264 passthrough (`-c copy`) + push RTSP (no re-encode)
-- `mediamtx` — bundled RTSP server (latest release fetched at build time)
+- `mediamtx` — bundled RTSP server (version pinned by the `MEDIAMTX_VERSION` build arg, default `v1.19.0`)
 - `s6-overlay` — process supervisor for running mediamtx + bridge together
 
 ## Disclaimer

@@ -19,7 +19,7 @@ flowchart LR
         gate["Wait for SPS+PPS+IDR<br/>skip headerless frames"]
         prepend["Prepend cached<br/>SPS/PPS to each IDR"]
     end
-    ff["ffmpeg -c copy<br/>setts CFR timestamps (origin 0)<br/>(+ PCMU audio -c:a copy)"]
+    ff["ffmpeg -c copy<br/>MPEG-TS in, camera RTP timestamps<br/>(+ PCMU audio, gaps filled, -c:a copy)"]
     mtx["MediaMTX<br/>RTSP :8554/birdfy"]
     client["Frigate / go2rtc /<br/>VLC / Home Assistant"]
 
@@ -135,19 +135,25 @@ Two more load-bearing fixes live in [`_aiortc_media_patches.py`](../_aiortc_medi
 
 ### Keyframe corruption (garbage frames with no start code)
 
-The camera's keyframes are large (~25–52 KB ≈ 50–110 RTP packets of FU-A fragments). aiortc's video jitter buffer defaults to `capacity=128`, so one keyframe nearly fills it; any reorder or a not-yet-recovered lost packet evicts the **head** of the keyframe (the FU-A start fragment carrying the NAL header + Annex B start code), and the surviving fragments reassemble into headerless garbage that nothing can decode. aiortc also NACKs a missing packet only **once** and only tracks gaps within `RTP_HISTORY_SIZE=128`.
+The camera's keyframes are large (~25–160 KB, roughly 50–300 RTP packets of FU-A fragments, depending on the scene). aiortc's video jitter buffer defaults to `capacity=128`, so one keyframe nearly fills it; any reorder or a not-yet-recovered lost packet evicts the **head** of the keyframe (the FU-A start fragment carrying the NAL header + Annex B start code), and the surviving fragments reassemble into headerless garbage that nothing can decode. aiortc also NACKs a missing packet only **once** and only tracks gaps within `RTP_HISTORY_SIZE=128`.
 
 `_aiortc_media_patches.py` fixes this by (1) widening the video jitter buffer (128 → 2048), (2) widening the NACK tracking window (128 → 1024), and (3) adding a **periodic re-NACK** loop per video receiver that re-requests still-missing sequence numbers until they arrive — which is what actually recovers a dropped keyframe-head fragment. All four parameters are env-tunable (see [Configuration](configuration.md)). It also logs the camera's advertised RTCP feedback (whether `nack` is supported), every re-NACK, and a per-session corruption tally for debugging.
 
-### Stream timestamps (broken timing → Frigate fps-cap kill / A/V drift)
+### Stream timestamps (latency, drops, A/V sync)
 
-The raw Annex B stream we feed ffmpeg under `-c copy` carries no container timing, so the passthrough must synthesize it. Approaches tried and rejected:
+The frames we tap carry no container timing of their own, so the bridge has to tell ffmpeg when each one belongs. Approaches tried and rejected:
 
 - **Arrival wall-clock on raw packets.** NACK-recovered/reordered frames arrive out of order, so DTS went backwards (`Non-monotonous DTS`) and the stream looked like ~30 fps to Frigate — its fps-cap watchdog killed the reader, tearing down the RTSP session, breaking ffmpeg's pipe, dropping the MediaMTX path, and cascading into `404 Not Found` on Frigate's restart.
-- **`-use_wallclock_as_timestamps` to share the audio clock.** Tempting (it would put video on the same real clock the audio sample count rides, killing A/V drift), but it stamps video PTS at *absolute epoch* (~1.7 billion seconds in 90 kHz units) while audio starts at ~0. The billion-second origin gap between the two tracks made downstream readers find no usable video stream (`Output file does not contain any stream` / `no video stream`) and crash-loop. The video PTS origin **must** be ~0 to match audio.
+- **`-use_wallclock_as_timestamps`.** It stamps video PTS at *absolute epoch* (~1.7 billion seconds in 90 kHz units) while audio starts at ~0; the origin gap made downstream readers find no usable video stream and crash-loop. The video PTS origin **must** be ~0 to match audio.
+- **A fixed frame rate via `setts`** (`setts=pts=N*K:dts=N*K`, `K = 90000/BIRDFY_FRAME_RATE`), the approach used before 0.2.0. It works only while `BIRDFY_FRAME_RATE` matches what the camera really sends, and the camera's rate changes (8.6 fps when measured in June 2026, about 9.2 fps in December). When the camera sent faster than the fixed rate, ffmpeg (paced against the real-time audio) fell behind: the bridge queue and ffmpeg's input queue filled, ~7% of frames were dropped and the feed ran about 2 minutes behind live. It remains available as `BIRDFY_VIDEO_TIMESTAMPS=cfr`.
 
-Current approach (`_rtp_forwarder.py`): assign constant-rate, strictly-monotonic timestamps **starting at PTS 0** on the copied stream with ffmpeg's `setts` bitstream filter, in RTP's native 90 kHz timebase (`setts=pts=N*K:dts=N*K:time_base=1/90000`, `K = 90000/BIRDFY_FRAME_RATE`). Frame N is stamped at `N/BIRDFY_FRAME_RATE` seconds — monotonic, no decode, origin-0 so audio and video start aligned. Neither `-fps_mode cfr` nor `-fflags +genpts` works here (under `-c copy` they dup/drop against *input* timestamps, but raw Annex B has none → unset PTS → muxer stall at speed ≈ 0.2×).
+Current approach (`_rtp_forwarder.py`, `BIRDFY_VIDEO_TIMESTAMPS=camera`): each frame is muxed to ffmpeg as **MPEG-TS stamped with the camera's own RTP timestamp**, starting at 0. MPEG-TS uses the same 90 kHz clock as RTP, so the camera's timing passes through unchanged and video flows at whatever rate the camera actually sends. The 32-bit RTP clock is unwrapped (it wraps every ~13 h), and a jump of more than 5 s or a step backwards is treated as a discontinuity (one nominal frame step) rather than a jump.
 
-**A/V drift caveat:** `setts` labels every frame exactly `1/FRAME_RATE` apart, while the audio rides its true 8 kHz µ-law sample clock. If `BIRDFY_FRAME_RATE` differs from the camera's real delivered rate (~8.6 fps measured, autoBitrate-driven — the SDP's 15 fps is the encoder ceiling), the video media clock runs fast/slow against audio and the two drift apart over a long session (a fixed `9` against a measured `8.6` ran ~4.5% fast — minutes of skew over an hour). The default is therefore the measured **`8.6`** (a float; `SETTS_TICK = round(90000/8.6) = 10465`), which brings the drift to the autoBitrate wobble floor. It can't reach exactly zero without re-encoding the audio (`aresample=async`) to actively track the video clock — a deliberate tradeoff to keep the audio path pure `-c:a copy`. Keep `BIRDFY_FRAME_RATE` on your camera's measured delivered rate.
+Two audio fixes keep audio from holding video back:
+
+- **Interleave cap.** ffmpeg's muxer waits for every stream before writing, by default for up to 10 s. The camera's audio arrives unevenly, which left video 4–13 s behind; `BIRDFY_MAX_INTERLEAVE_MS` (default 500) caps that wait.
+- **Audio gap fill.** ffmpeg times the raw PCMU input by counting samples, and audio has no retransmission, so every lost packet put audio further behind real time and ffmpeg slowed video to match (~6 s of creep per hour). The PCMU RTP timestamp counts samples, so the gap between packets is exactly the number of missing samples; the bridge prepends that much G.711 silence. Gaps over 10 s are treated as discontinuities and not filled.
+
+Result in soak tests: about 1–2 s behind live, flat over many hours, no dropped frames.
 
 > Downstream, point Frigate at the bridge per [Pointing Frigate at the bridge](frigate.md): hardware-decode the full-res stream rather than re-encoding a go2rtc detect substream, which avoids reintroducing the same fps-cap teardown on the substream hop.

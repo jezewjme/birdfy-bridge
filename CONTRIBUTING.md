@@ -5,7 +5,7 @@ Thanks for considering a contribution! This is a small homelab tool, so the bar 
 ## Dev setup
 
 ```bash
-git clone https://github.com/<owner>/birdfy-bridge.git
+git clone https://github.com/jezewjme/birdfy-bridge.git
 cd birdfy-bridge
 python -m venv .venv
 . .venv/bin/activate           # Linux/macOS
@@ -25,8 +25,7 @@ Integration tests are opt-in via the `integration` mark and are not run in CI.
 ## Code style
 
 ```bash
-ruff check .
-ruff format --check .
+ruff check .        # CI runs this on every PR
 ```
 
 The codebase prefers terse, technical writing in both code and prose. Comments should explain non-obvious *why*, not *what*. If you find yourself documenting what a well-named function does, consider renaming the function instead.
@@ -35,8 +34,8 @@ The codebase prefers terse, technical writing in both code and prose. Comments s
 
 - **More camera models.** If you have a Birdfy / Netvue device this bridge doesn't yet handle, open an issue with the device list output (with serials redacted) and we can work through the protocol.
 - **KVS WebRTC path** (`onAddx: false` devices). This needs `boto3` + the AWS KVS WebRTC signaling client.
-- **RTCP PLI on data-channel open** to shorten the ~15s wait for the first keyframe.
-- **Audio mux** — the audio track is received but currently discarded.
+- **Token refresh.** The `refreshToken` renewal endpoint is a best guess (see [Operations](docs/operations.md#limitations-and-caveats)); a capture of the real app refreshing a token would settle it.
+- **Reports from other cameras/regions.** It's confirmed on the Birdfy Feeder Bamboo (US); results from other models or regions help, good or bad.
 
 ## Protocol reverse-engineering
 
