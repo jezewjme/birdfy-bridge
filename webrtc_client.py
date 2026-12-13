@@ -568,6 +568,18 @@ async def connect_and_stream(
                             pc.signalingState,
                         )
                     elif sdp:
+                        if pc.signalingState != "have-local-offer":
+                            # Not a repeat of ours: a different ICE session (another
+                            # viewer on the account, or the camera restarted). Applying
+                            # it raises and ends this session, as before.
+                            current = pc.remoteDescription
+                            logger.warning(
+                                "SDP_ANSWER for a different ICE session (ufrag %s, ours %s) "
+                                "in signaling state %s — another viewer on this account?",
+                                _ice_ufrag(sdp),
+                                _ice_ufrag(current.sdp) if current else None,
+                                pc.signalingState,
+                            )
                         await pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type="answer")
                         )
