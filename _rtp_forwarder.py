@@ -501,6 +501,55 @@ def _start_ffmpeg(rtsp_output: str, audio_read_fd: int | None = None) -> subproc
         )
 
 
+# Silence byte per G.711 variant (one byte per sample).
+_G711_SILENCE = {"mulaw": b"\xff", "alaw": b"\xd5"}
+# Audio gaps longer than this are treated as a discontinuity, not filled.
+MAX_AUDIO_GAP_SECONDS = 10
+
+
+class _AudioGapFiller:
+    """Keep the audio sample count in step with the camera's audio clock.
+
+    ffmpeg derives audio timestamps by counting samples. Audio has no
+    retransmission, so every lost packet (or silence the camera doesn't send)
+    put the audio timeline further behind real time, and ffmpeg, which reads
+    whichever input is behind, paced video to it: ~6 s/hour of creep (2026-12-13).
+    The PCMU RTP timestamp counts samples, so a gap between packets is exactly the
+    number of missing samples: prepend that much silence.
+    """
+
+    def __init__(self, sample_fmt: str = AUDIO_SAMPLE_FMT, channels: int = AUDIO_CHANNELS,
+                 sample_rate: int = AUDIO_SAMPLE_RATE):
+        self._silence = _G711_SILENCE.get(sample_fmt)
+        self._channels = max(channels, 1)
+        self._max_gap = sample_rate * MAX_AUDIO_GAP_SECONDS
+        self._last_ts: int | None = None
+        self._last_samples = 0
+        self.packets = 0
+        self.gaps = 0
+        self.filled_samples = 0
+        self.discontinuities = 0
+
+    def fill(self, data: bytes, rtp_ts: int | None) -> bytes:
+        self.packets += 1
+        samples = len(data) // self._channels
+        out = data
+        if self._silence is not None and rtp_ts is not None and self._last_ts is not None:
+            delta = (rtp_ts - self._last_ts) % (1 << 32)
+            if delta > self._max_gap:
+                self.discontinuities += 1
+            else:
+                gap = delta - self._last_samples
+                if gap > 0:
+                    self.gaps += 1
+                    self.filled_samples += gap
+                    out = self._silence * (gap * self._channels) + data
+        if rtp_ts is not None:
+            self._last_ts = rtp_ts
+            self._last_samples = samples
+        return out
+
+
 class _AudioPump:
     """Owns the OS pipe that carries µ-law audio to one ffmpeg instance and the
     background task that drains the audio frame queue into it.
@@ -656,19 +705,31 @@ async def forward_video(
     audio_pump: _AudioPump | None = None
 
     if audio_enabled:
+        gap_filler = _AudioGapFiller()
+
         def _on_audio(jf: JitterFrame) -> None:
             nonlocal audio_frames_seen
             if not jf.data:
                 return
             audio_frames_seen += 1
+            data = gap_filler.fill(jf.data, getattr(jf, "timestamp", None))
+            if audio_frames_seen % 15000 == 0:  # ~every 5 min at 50 packets/s
+                logger.info(
+                    "RTP forwarder audio: %d packets, filled %.1f s of gaps (%d gaps), "
+                    "%d discontinuities",
+                    gap_filler.packets,
+                    gap_filler.filled_samples / AUDIO_SAMPLE_RATE,
+                    gap_filler.gaps,
+                    gap_filler.discontinuities,
+                )
             try:
-                audio_queue.put_nowait(jf.data)
+                audio_queue.put_nowait(data)
             except asyncio.QueueFull:
                 # Drop oldest so we favor fresh audio (avoids unbounded a/v skew
                 # if ffmpeg isn't draining yet).
                 try:
                     audio_queue.get_nowait()
-                    audio_queue.put_nowait(jf.data)
+                    audio_queue.put_nowait(data)
                 except asyncio.QueueEmpty:
                     pass
 

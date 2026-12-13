@@ -111,3 +111,33 @@ def test_audio_interleave_wait_is_capped(monkeypatch):
     assert cmd[cmd.index("-max_interleave_delta") + 1] == "500000"
     rf._start_ffmpeg("rtsp://localhost:8554/birdfy")  # video-only: nothing to wait for
     assert "-max_interleave_delta" not in seen["cmd"]
+
+
+def test_audio_gap_filler_fills_lost_packets_with_silence():
+    f = rf._AudioGapFiller(sample_fmt="mulaw", channels=1, sample_rate=8000)
+    pkt = b"\x10" * 160  # 20 ms of PCMU
+    assert f.fill(pkt, 1000) == pkt
+    assert f.fill(pkt, 1160) == pkt  # contiguous: nothing added
+    out = f.fill(pkt, 1160 + 3 * 160)  # two packets (320 samples) missing
+    assert out == b"\xff" * 320 + pkt
+    assert (f.gaps, f.filled_samples) == (1, 320)
+
+
+def test_audio_gap_filler_handles_wrap_and_discontinuity():
+    f = rf._AudioGapFiller(sample_fmt="mulaw", channels=1, sample_rate=8000)
+    pkt = b"\x10" * 160
+    f.fill(pkt, (1 << 32) - 160)
+    assert f.fill(pkt, 0) == pkt  # wraps cleanly
+    assert f.fill(pkt, 8000 * 60) == pkt  # 60 s jump: discontinuity, no fill
+    assert f.discontinuities == 1 and f.filled_samples == 0
+    assert f.fill(pkt, 100) == pkt  # backwards: discontinuity too
+    assert f.discontinuities == 2
+
+
+def test_audio_gap_filler_leaves_unknown_formats_and_missing_ts_alone():
+    f = rf._AudioGapFiller(sample_fmt="s16le", channels=1, sample_rate=8000)
+    f.fill(b"\x00" * 320, 0)
+    assert f.fill(b"\x00" * 320, 1000) == b"\x00" * 320
+    g = rf._AudioGapFiller(sample_fmt="mulaw")
+    g.fill(b"\x10" * 160, None)
+    assert g.fill(b"\x10" * 160, None) == b"\x10" * 160
