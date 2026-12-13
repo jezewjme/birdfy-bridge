@@ -29,11 +29,11 @@ _ufrag_done: set[int] = set()
 _orig_request_received = aioice.ice.Connection.request_received
 
 
-# aioice's request_received takes (message, addr, protocol) in the version
-# installed here; newer aioice adds a fourth arg, raw_data. Accept it as
-# optional so the patch works with either, and forward it only when the
-# original takes it.
-def _patched_request_received(self, message, addr, protocol, raw_data=None):
+# aioice <= 0.12 calls request_received(message, addr, protocol, raw_data);
+# 0.13 dropped raw_data. Take whatever extra positional args the caller sends
+# and hand them back unchanged, so the patch fits either version without
+# guessing (and without a try/except TypeError that could re-run a request).
+def _patched_request_received(self, message, addr, protocol, *rest):
     """Replacement for aioice.ice.Connection.request_received.
 
     Fixes three observed camera quirks:
@@ -58,12 +58,7 @@ def _patched_request_received(self, message, addr, protocol, raw_data=None):
          camera honors its setup:active role and sends ClientHello as normal.
     """
     if message.message_method != stun.Method.BINDING:
-        if raw_data is None:
-            return _orig_request_received(self, message, addr, protocol)
-        try:
-            return _orig_request_received(self, message, addr, protocol, raw_data)
-        except TypeError:
-            return _orig_request_received(self, message, addr, protocol)
+        return _orig_request_received(self, message, addr, protocol, *rest)
 
     # 1. Update remote ufrag on first mismatch (camera's stale-session bug)
     username = message.attributes.get("USERNAME", "")

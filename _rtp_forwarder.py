@@ -12,8 +12,9 @@ jitter buffer hands a complete frame back, we also push the Annex B bytes to
 an ffmpeg `-c copy -f rtsp` subprocess. No decode, no encode.
 
 How we hook in:
-  RTCRtpReceiver._handle_rtp_packet calls self.__jitter_buffer.add(packet)
-  which returns (pli_flag, encoded_frame). The JitterFrame.data field is the
+  RTCRtpReceiver._handle_rtp_packet calls self.__jitter_buffer.add(...),
+  which returns (pli_flag, frames): one frame or None on aiortc <= 1.16, a
+  list of frames on 1.17+ (see _as_frames). The JitterFrame.data field is the
   concatenation of every packet's depayloaded bytes — for H264 that is
   ready-to-mux Annex B. We wrap the jitter buffer's `add` method per-receiver
   so we see every assembled frame the moment it's completed.
@@ -205,11 +206,26 @@ class _ParamSetCache:
             self.pps = nal
 
 
+def _as_frames(result) -> list:
+    """Normalise JitterBuffer.add's frame result across aiortc versions.
+
+    None (no frame yet) -> []; a list or tuple of frames (aiortc >= 1.17
+    returns a list) -> list(result); anything else is one frame (aiortc <= 1.16
+    returns a single JitterFrame).
+    """
+    if result is None:
+        return []
+    if isinstance(result, (list, tuple)):
+        return list(result)
+    return [result]
+
+
 def _wrap_jitter_buffer(receiver, on_frame) -> None:
     """Wrap the receiver's private __jitter_buffer so we get a callback per frame.
 
-    Calls `on_frame(jitter_frame)` whenever the buffer completes a frame.
-    `on_frame` runs on the same loop/thread as _handle_rtp_packet (no locking).
+    Calls `on_frame(jitter_frame)` once per frame the buffer completes (aiortc
+    1.17 can complete several in one add()). `on_frame` runs on the same
+    loop/thread as _handle_rtp_packet (no locking).
     Idempotent: re-wrapping is a no-op via a marker attribute.
     """
     jb: JitterBuffer | None = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
@@ -221,23 +237,19 @@ def _wrap_jitter_buffer(receiver, on_frame) -> None:
 
     original_add = jb.add
 
-    # aiortc's receiver passes retransmitted=<bool> (newer aiortc); older
-    # aiortc calls add(packet) and its JitterBuffer takes no such arg.
-    # Accept it either way and forward it only when the original takes it.
-    def add(packet, retransmitted=False):
-        try:
-            pli_flag, encoded_frames = original_add(packet, retransmitted=retransmitted)
-        except TypeError:
-            pli_flag, encoded_frames = original_add(packet)
-        if encoded_frames is not None:
-            # Newer aiortc returns a list of frames; older returns one frame.
-            frames = encoded_frames if isinstance(encoded_frames, list) else [encoded_frames]
-            for frame in frames:
-                try:
-                    on_frame(frame)
-                except Exception:
-                    logger.exception("RTP forwarder on_frame callback raised")
-        return pli_flag, encoded_frames
+    # aiortc <= 1.16 calls add(packet) and gets (pli_flag, frame-or-None);
+    # 1.17 calls add(packet, retransmitted=...) and gets (pli_flag, [frames]).
+    # Pass the caller's arguments straight through and hand its result back
+    # unchanged, so the receiver sees its own version's shape; only our tap
+    # normalises the frames. No signature guessing, no TypeError retries.
+    def add(*args, **kwargs):
+        pli_flag, result = original_add(*args, **kwargs)
+        for frame in _as_frames(result):
+            try:
+                on_frame(frame)
+            except Exception:
+                logger.exception("RTP forwarder on_frame callback raised")
+        return pli_flag, result
 
     jb.add = add  # type: ignore[method-assign]
     jb._birdfy_tapped = True  # type: ignore[attr-defined]

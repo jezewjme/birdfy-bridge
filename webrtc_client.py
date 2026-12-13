@@ -685,6 +685,31 @@ async def _stream_video(track, rtsp_output: str, state: dict, pc=None):
         _kill_ffmpeg(state)
 
 
+def _rtcp_payload(packet):
+    """Shape one RTCP packet for RTCRtpReceiver._send_rtcp on this aiortc.
+
+    aiortc <= 1.16 takes a single packet; 1.17 takes a list of packets. Passing
+    the wrong one fails inside the nudger's try/except, so FIR would silently
+    stop being sent. Checked once, from the signature, not by trial calls.
+    """
+    return [packet] if _SEND_RTCP_TAKES_LIST else packet
+
+
+def _send_rtcp_takes_list() -> bool:
+    import inspect
+
+    from aiortc.rtcrtpreceiver import RTCRtpReceiver
+
+    try:
+        params = list(inspect.signature(RTCRtpReceiver._send_rtcp).parameters)
+    except (TypeError, ValueError):
+        return False
+    return len(params) > 1 and params[1] == "packets"
+
+
+_SEND_RTCP_TAKES_LIST = _send_rtcp_takes_list()
+
+
 async def _pli_nudger(pc):
     """Send RTCP PLI **and** FIR to the video sender every 2s until cancelled.
 
@@ -733,7 +758,7 @@ async def _pli_nudger(pc):
                                 media_ssrc=0,  # RFC 5104: SHOULD be 0 for FIR
                                 fci=fci,
                             )
-                            await receiver._send_rtcp(fir)
+                            await receiver._send_rtcp(_rtcp_payload(fir))
                             logger.debug(f"Sent FIR seq={fir_seq} for video ssrc={ssrc}")
                         except Exception as e:
                             logger.debug(f"FIR send failed for ssrc={ssrc}: {e}")
