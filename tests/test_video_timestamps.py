@@ -94,3 +94,20 @@ def test_ts_writer_round_trips_camera_timestamps():
     assert len(got) == len(pkts)
     steps = {b - a for a, b in zip(got, got[1:], strict=False)}
     assert steps == {9783}  # camera spacing preserved across the 32-bit wrap
+
+
+def test_audio_interleave_wait_is_capped(monkeypatch):
+    seen = {}
+
+    class _FakePopen:
+        def __init__(self, cmd, **kw):
+            seen["cmd"] = cmd
+            self.stdin = None
+
+    monkeypatch.setattr(rf.subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(rf, "MAX_INTERLEAVE_MS", 500)
+    rf._start_ffmpeg("rtsp://localhost:8554/birdfy", audio_read_fd=10)
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("-max_interleave_delta") + 1] == "500000"
+    rf._start_ffmpeg("rtsp://localhost:8554/birdfy")  # video-only: nothing to wait for
+    assert "-max_interleave_delta" not in seen["cmd"]

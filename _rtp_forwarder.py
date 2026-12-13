@@ -118,6 +118,12 @@ MAX_RTP_STEP = 90000 * 5
 # raising this. At ~9 fps, 512 frames ≈ 57s of slack. Override via env if needed.
 QUEUE_MAXSIZE = int(os.getenv("BIRDFY_FORWARD_QUEUE", "512") or "512")
 
+# How long ffmpeg's muxer may hold video back waiting for audio to catch up
+# (-max_interleave_delta). The camera's audio arrives unevenly, and at ffmpeg's
+# default of 10 s video sat 4-13 s behind live with audio on vs ~1.7 s with audio
+# off (2026-12-13). 0 here means "use ffmpeg's default".
+MAX_INTERLEAVE_MS = int(os.getenv("BIRDFY_MAX_INTERLEAVE_MS", "500") or "500")
+
 # Where ffmpeg's stderr is written. We tail this into the main log on exit so
 # ffmpeg's own diagnosis ("non-existing PPS", "Invalid data", etc.) is visible
 # in the bridge log rather than only in a temp file.
@@ -472,6 +478,9 @@ def _start_ffmpeg(rtsp_output: str, audio_read_fd: int | None = None) -> subproc
     if audio_read_fd is not None:
         # PCMU is a native RTP/RTSP payload — copy it through, no re-encode.
         cmd += ["-c:a", "copy", "-map", "0:v:0", "-map", "1:a:0"]
+        if MAX_INTERLEAVE_MS > 0:
+            # Don't let a late/paused audio stream hold video back (see MAX_INTERLEAVE_MS).
+            cmd += ["-max_interleave_delta", str(MAX_INTERLEAVE_MS * 1000)]
     else:
         cmd += ["-an"]
     cmd += [
