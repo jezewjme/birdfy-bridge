@@ -8,7 +8,7 @@
 # Bump only after a live-camera test, not on CI alone.
 aiortc>=1.17.2,<1.18
 aioice>=0.15.1,<0.16
-aiohttp>=3.14.1,<4.0
+aiohttp>=3.14.5,<4.0
 # websockets renamed extra_headers -> additional_headers in 14.0 (and removed
 # the old name). webrtc_client._ws_header_kwargs() now detects which name the
 # installed connect() accepts, and every other API we use (send/close/async-for/
