@@ -302,6 +302,21 @@ async def test_stop_live_exception_returns_false(patch_session):
     assert await stop_live(_STOP_TICKET) is False
 
 
+@pytest.mark.asyncio
+async def test_stop_live_logs_time_and_result(patch_session, caplog):
+    patch_session([(200, '{"result":-3021,"msg":"DEVICE_NO_RESPONSE","data":{}}')])
+    with caplog.at_level("INFO"):
+        await stop_live(_STOP_TICKET)
+    assert "stoplive took 0.0s: result=-3021 msg=DEVICE_NO_RESPONSE" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stop_live_timeout_is_named(patch_session, caplog):
+    patch_session([TimeoutError()])  # str() of this is empty
+    await stop_live(_STOP_TICKET)
+    assert "TimeoutError" in caplog.text
+
+
 # --- get_stream_play ------------------------------------------------------
 
 @pytest.mark.asyncio

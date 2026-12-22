@@ -50,9 +50,9 @@ flowchart TD
     online -->|no / unknown| stream["connect_and_stream()<br/>WebRTC → RTSP"]
     stream --> race{stream ends<br/>or mode→off?}
     race -->|mode→off mid-session| teardown["cancel stream<br/>stop_live()"] --> start
-    race -->|stream ended| dur{lasted ≥ 60s?}
+    race -->|stream ended| dur{connected and<br/>lasted ≥ 60s?}
     dur -->|yes: real session| reset["reset backoff ladder<br/>reconnect in 2s"] --> start
-    dur -->|no: short/failed| ladder["step BACKOFF_SCHEDULE<br/>2→10→30→60→120→300s"] --> start
+    dur -->|no: short/failed| ladder["online: 2→10→30→60s, then 300s after 15 min<br/>otherwise: 2→10→30→60→120→300s"] --> start
 ```
 
 The 60-second bar distinguishes a real stream from a failed handshake, and the backoff ladder stops an offline camera from being polled every 2s (which would burn battery waking it). See [Operations](operations.md) and [The three modes](home-assistant.md#the-three-modes).

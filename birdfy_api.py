@@ -805,6 +805,17 @@ def device_state_summary(state: dict | None) -> dict:
     }
 
 
+def device_info_line(state: dict | None) -> str:
+    """Camera firmware and Wi-Fi level from selectsingledevice, for the log."""
+    s = state or {}
+
+    def _show(key):
+        v = s.get(key)
+        return str(v)[:24] if isinstance(v, (str, int, float)) and v != "" else "unknown"
+
+    return f"firmware={_show('firmwareId')} wifiPowerLevel={_show('wifiPowerLevel')}"
+
+
 async def stop_live(ticket: dict) -> bool:
     """
     POST {endpoint}device/stoplive — the browser calls this between a failed
@@ -832,6 +843,7 @@ async def stop_live(ticket: dict) -> bool:
     }
     url = f"{endpoint}device/stoplive"
     logger.info(f"STOP LIVE -> {url} sn={addx_sn}")
+    t0 = time.monotonic()
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
@@ -841,12 +853,26 @@ async def stop_live(ticket: dict) -> bool:
                 logger.debug(f"  HTTP {resp.status}: {_redact_response(text, limit=400)}")
                 if resp.status != 200:
                     logger.warning(
-                        f"stoplive HTTP {resp.status}: {_redact_response(text, limit=200)}"
+                        f"stoplive HTTP {resp.status} after {time.monotonic() - t0:.1f}s: "
+                        f"{_redact_response(text, limit=200)}"
                     )
                     return False
+                # The cloud waits about 10s for a camera that isn't listening, then
+                # still returns 200, so log the time and the result, not just success.
+                try:
+                    reply = json.loads(text)
+                    result, msg = reply.get("result"), str(reply.get("msg"))[:60]
+                except (ValueError, AttributeError):
+                    result, msg = None, "unreadable reply"
+                logger.info(
+                    "stoplive took %.1fs: result=%s msg=%s", time.monotonic() - t0, result, msg
+                )
                 return True
     except Exception as e:
-        logger.warning(f"stoplive call failed: {e}")
+        # A timeout has an empty message, so name the exception type too.
+        logger.warning(
+            f"stoplive call failed after {time.monotonic() - t0:.1f}s: {type(e).__name__}: {e}"
+        )
         return False
 
 
