@@ -30,6 +30,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 import uuid
 
 import websockets
@@ -89,6 +90,8 @@ def _ws_header_kwargs(headers: dict) -> dict:
 # Birdfy camera takes 30s+ to produce a first decodable frame even with PLIs;
 # during steady-state, gaps are <1s.
 FRAME_TIMEOUT = 90
+# How long to wait for the camera's SDP_ANSWER before retrying with a new ticket.
+ANSWER_TIMEOUT = 12
 DATA_CHANNEL_LABEL = os.getenv("BIRDFY_DC_LABEL", "webDataChannel")
 DATA_CHANNEL_PROTOCOL = os.getenv("BIRDFY_DC_PROTOCOL", "")
 _default_payloads = [
@@ -131,9 +134,12 @@ def _build_ws_url(ticket: dict) -> str:
     return url
 
 
-def _build_session_id(ticket: dict, a4x_user_id: str) -> str:
-    """Build sessionId: web-{userId}-{timestamp}"""
-    return f"web-{a4x_user_id}-{int(asyncio.get_event_loop().time() * 1000)}"
+def _build_session_id(viewer_id: str) -> str:
+    """Build a per-attempt sessionId: web-{viewerId}-{epoch ms}.
+
+    Same shape as my.birdfy.com, which uses a new value for every attempt.
+    """
+    return f"web-{viewer_id}-{int(time.time() * 1000)}"
 
 
 def _make_ice_config(ticket: dict) -> RTCConfiguration:
@@ -281,7 +287,9 @@ async def connect_and_stream(
     # sender_id must match ticket["id"] — that is how the signaling server identifies us.
     # (confirmed from PEER_IN recipientClientId matching ticket.id, not the Netvue userID)
     sender_id = str(ticket.get("id") or a4x_user_id or uuid.uuid4().hex[:8])
-    session_id = sender_id
+    # New for every attempt, like the browser. The viewer id above never changes, so
+    # reusing it here made every offer look like the same session (issue #32).
+    session_id = _build_session_id(sender_id)
     # recipient is the camera's addxSn (its master client ID)
     recipient_id = serial_number or ""
 
@@ -441,9 +449,12 @@ async def connect_and_stream(
                 # full reconnect with a new ticket. We mirror that: give it 12s, then
                 # close the WS so main() loops with a fresh ticket.
                 try:
-                    await asyncio.wait_for(answer_received.wait(), timeout=12)
+                    await asyncio.wait_for(answer_received.wait(), timeout=ANSWER_TIMEOUT)
                 except asyncio.TimeoutError:
-                    logger.warning("No SDP_ANSWER within 12s — closing WS to retry with fresh ticket")
+                    logger.warning(
+                        "No SDP_ANSWER within %ss — closing WS to retry with fresh ticket",
+                        ANSWER_TIMEOUT,
+                    )
                     await ws.close()
 
             async def _pc_end_watchdog():
@@ -503,8 +514,10 @@ async def connect_and_stream(
                 except asyncio.CancelledError:
                     return
 
-            asyncio.ensure_future(_peer_in_watchdog())
-            asyncio.ensure_future(_answer_watchdog())
+            # Cancelled with the session, so a timer can't outlive it and log a
+            # false timeout during the next attempt.
+            session_tasks.append(asyncio.ensure_future(_peer_in_watchdog()))
+            session_tasks.append(asyncio.ensure_future(_answer_watchdog()))
             session_tasks.append(asyncio.ensure_future(_pc_end_watchdog()))
             heartbeat_task = asyncio.ensure_future(_ice_heartbeat())
 

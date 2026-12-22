@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Every connection attempt now sends a new `sessionId`, like the browser. It was
+  the fixed viewer id, so all offers looked like the same session. Related to #32,
+  but not shown to fix it: the camera can still leave an offer unanswered.
+- The answer and PEER_IN timers stop with their session instead of logging a false
+  "No SDP_ANSWER" during the next one.
+
 ### Changed
 - `compose.yaml` now uses the published image `ghcr.io/jezewjme/birdfy-bridge:latest`
   instead of building from source (swap in `build: .` to build locally).
