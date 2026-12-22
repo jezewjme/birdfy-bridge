@@ -163,7 +163,7 @@ def test_report_says_camera_hung_up(monkeypatch):
 
     report = _run_with_camera(monkeypatch, after_connect=hang_up)
     assert report.connected is not None
-    assert "camera closed the connection" in report.end_reason
+    assert "camera hung up" in report.end_reason
 
 
 def test_report_says_camera_went_silent(monkeypatch):

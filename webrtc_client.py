@@ -723,7 +723,7 @@ async def connect_and_stream(
 
 
 def _pc_end_reason(pc, *, was_connected: bool) -> str:
-    """Say why the peer connection ended: camera hung up, went silent, or failed."""
+    """Say why the peer connection ended: the camera went silent, or it was closed."""
     if not was_connected:
         return f"connection {pc.connectionState} before it was up"
     try:
@@ -735,7 +735,8 @@ def _pc_end_reason(pc, *, was_connected: bool) -> str:
         return f"connection {pc.connectionState} (cause unknown)"
     if silent:
         return "camera went silent (keepalives unanswered)"
-    return f"camera closed the connection ({pc.connectionState})"
+    # Usually the camera hanging up, but losing our own socket looks the same.
+    return f"connection {pc.connectionState}, not a keepalive timeout (camera hung up, or local socket lost)"
 
 
 async def _stream_video(track, rtsp_output: str, state: dict, pc=None):
