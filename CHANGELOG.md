@@ -22,8 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If the signaling server drops a connection before the camera shows up, the bridge
   retries once after 2 s. It used to wait up to 5 minutes, and was then dropped the
   same way again (#32).
+- Closing a connection can take at most 10 s, so a stuck close can't hang the bridge.
 
 ### Changed
+- The image and CI use Python 3.15 (was 3.12), with websockets 17 and av 19.
 - When the cloud says the camera is online but it won't connect, the bridge retries at
   least every 60 s for 15 minutes before backing off to 5 minutes (#32). Offline
   cameras still wait 5 minutes.

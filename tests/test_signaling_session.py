@@ -265,3 +265,18 @@ def test_report_says_server_dropped_us_before_the_camera(monkeypatch):
             )
 
     assert asyncio.run(go()).dropped_before_camera
+
+
+def test_stuck_close_does_not_hang_the_bridge(monkeypatch, caplog):
+    real_close = RTCPeerConnection.close
+
+    async def stuck(self):
+        await real_close(self)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(webrtc_client, "CLOSE_TIMEOUT", 0.2)
+    monkeypatch.setattr(RTCPeerConnection, "close", stuck)
+    with caplog.at_level(logging.WARNING):
+        seen, _ = _run(monkeypatch, attempts=1, hang_up=True)
+    assert len(seen) == 1
+    assert "Closing the connection took over 0.2s" in caplog.text

@@ -96,6 +96,10 @@ ANSWER_TIMEOUT = 12
 # How long the connection may take after the answer. It normally takes under a
 # second; without a limit a stalled one waited forever.
 CONNECT_TIMEOUT = 20
+
+# Cap on tearing down the connection. aioice waits for its sockets to close with no
+# limit, and a test run got stuck there once, which would hang the bridge.
+CLOSE_TIMEOUT = 10
 DATA_CHANNEL_LABEL = os.getenv("BIRDFY_DC_LABEL", "webDataChannel")
 DATA_CHANNEL_PROTOCOL = os.getenv("BIRDFY_DC_PROTOCOL", "")
 _default_payloads = [
@@ -725,7 +729,10 @@ async def connect_and_stream(
             if transceiver.kind == "video" and transceiver.receiver is not None:
                 _aiortc_media_patches.detach_periodic_renack(transceiver.receiver)
         _kill_ffmpeg(ffmpeg_state)
-        await pc.close()
+        try:
+            await asyncio.wait_for(pc.close(), CLOSE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("Closing the connection took over %ss — moving on", CLOSE_TIMEOUT)
     return report
 
 

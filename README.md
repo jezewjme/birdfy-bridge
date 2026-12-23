@@ -19,6 +19,7 @@ For the same reason, run only one bridge per Birdfy account. More in [Limitation
 ## Supported cameras
 
 - **Birdfy Feeder Bamboo** (confirmed)
+- **Birdfy Cam (original)** (confirmed by a user): the camera stops responding about every 2 hours, and the bridge reconnects on its own, usually within a minute or two ([#32](https://github.com/jezewjme/birdfy-bridge/issues/32)).
 - Other Addx-based Birdfy / Netvue cameras (`onAddx: true` in the device list) should work; please open an issue if you try one.
 - Newer KVS-based devices (`onAddx: false`) are not yet supported — see [Limitations and caveats](docs/operations.md#limitations-and-caveats).
 
