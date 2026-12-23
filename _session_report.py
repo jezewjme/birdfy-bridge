@@ -9,6 +9,8 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 
+TAKEN_OVER = "another viewer took the camera"
+
 
 def fmt_duration(seconds: float) -> str:
     """12 -> '12s', 754 -> '12m34s', 7554 -> '2h05m'."""
@@ -49,6 +51,21 @@ class SessionReport:
         if self.end_reason is None:
             self.end_reason = reason
             self.ended = time.monotonic()
+
+    @property
+    def dropped_before_camera(self) -> bool:
+        """The signaling server hung up before the camera showed up."""
+        return (
+            self.signaling is not None
+            and self.peer_in is None
+            and self.connected is None
+            and (self.end_reason or "").startswith("signaling")
+        )
+
+    @property
+    def taken_over(self) -> bool:
+        """Another viewer, such as the phone app, took the camera from us."""
+        return self.end_reason == TAKEN_OVER
 
     def describe(self) -> str:
         ended = self.ended if self.ended is not None else time.monotonic()

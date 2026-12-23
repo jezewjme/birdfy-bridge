@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "No SDP_ANSWER" during the next one.
 - A connection that stalls after the camera answers is dropped after 20 s. It used to
   wait forever, until something restarted the container.
+- The camera feeds one viewer at a time. When another one, such as the phone app, takes
+  it, the bridge now logs that and waits 2 minutes before taking it back
+  (`BIRDFY_YIELD_SECONDS`). It used to fail with an `InvalidStateError` traceback and
+  reconnect at once, which froze the app.
+- If the signaling server drops a connection before the camera shows up, the bridge
+  retries once after 2 s. It used to wait up to 5 minutes, and was then dropped the
+  same way again (#32).
 
 ### Changed
 - When the cloud says the camera is online but it won't connect, the bridge retries at

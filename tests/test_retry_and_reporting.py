@@ -4,9 +4,14 @@ import logging
 
 import pytest
 
-from _session_report import SessionReport, fmt_duration
+from _session_report import TAKEN_OVER, SessionReport, fmt_duration
 from birdfy_api import device_info_line
-from tests.test_main_flow import _ModeMqtt, main  # imports main with dummy credentials
+from tests.test_main_flow import (  # imports main with dummy credentials
+    _ModeMqtt,
+    _patch_common,
+    _SpyMqtt,
+    main,
+)
 
 
 def test_online_camera_is_retried_quickly_then_backs_off():
@@ -125,3 +130,75 @@ def test_device_info_line():
 
 def test_fmt_duration():
     assert [fmt_duration(s) for s in (12, 754, 7554)] == ["12s", "12m34s", "2h05m"]
+
+
+def _dropped(online=1):
+    return SessionReport(
+        started=0.0, online=online, signaling=1.0, ended=3.0,
+        end_reason="signaling dropped (no close frame received or sent)",
+    )
+
+
+def test_signaling_drop_gets_one_quick_retry(monkeypatch):
+    # Wedge from #32: unanswered offers, then a drop on every later attempt.
+    sleeps = _drive_main(
+        monkeypatch,
+        reports=[_failed() for _ in range(4)] + [_dropped() for _ in range(4)],
+        seconds_per_attempt=5,
+    )
+    assert sleeps == [2, 10, 30, 60, 2, 60, 2, 60]
+
+
+def test_quick_retry_still_applies_after_the_online_window(monkeypatch):
+    sleeps = _drive_main(
+        monkeypatch, reports=[_failed()] + [_dropped() for _ in range(40)], seconds_per_attempt=5
+    )
+    assert sleeps[-4:] == [2, 300, 2, 300]
+
+
+def test_no_quick_retry_unless_the_cloud_says_online(monkeypatch):
+    sleeps = _drive_main(
+        monkeypatch, reports=[_dropped(online=None) for _ in range(3)], seconds_per_attempt=5
+    )
+    assert sleeps == [2, 10, 30]
+
+
+def test_drop_after_the_camera_showed_up_is_an_ordinary_failure():
+    report = _dropped()
+    assert report.dropped_before_camera
+    report.peer_in = 2.0
+    assert not report.dropped_before_camera
+    assert not _failed().dropped_before_camera
+
+
+def _taken_over():
+    return SessionReport(
+        started=0.0, online=1, connected=1.0, ended=30.0, end_reason=TAKEN_OVER
+    )
+
+
+def test_bridge_leaves_the_camera_to_another_viewer(monkeypatch):
+    # Reconnecting at once froze the phone app. Also not counted as a failure.
+    sleeps = _drive_main(
+        monkeypatch,
+        reports=[_failed(), _failed(), _taken_over(), _failed(), _taken_over()],
+        seconds_per_attempt=30,
+    )
+    assert sleeps == [2, 10, 120, 2, 120]
+
+
+@pytest.mark.parametrize("report, stops", [(_taken_over(), 0), (_failed(), 1)])
+def test_stoplive_is_skipped_after_a_takeover(monkeypatch, report, stops):
+    calls = []
+
+    async def fake_connect(**kw):
+        return report
+
+    async def fake_stop(ticket):
+        calls.append(ticket)
+
+    _patch_common(monkeypatch, state={"online": 1})
+    monkeypatch.setattr(main, "connect_and_stream", fake_connect)
+    monkeypatch.setattr(main, "stop_live", fake_stop)
+    assert asyncio.run(main.run_once(_SpyMqtt())) is report
+    assert len(calls) == stops

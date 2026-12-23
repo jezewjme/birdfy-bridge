@@ -194,3 +194,74 @@ def test_report_says_no_answer(monkeypatch):
     assert "received after offer: nothing" in report.describe()
     # The line is meant to be shared, so it must not carry ids.
     assert VIEWER not in report.describe() and CAMERA not in report.describe()
+
+
+def test_another_viewers_answer_ends_the_session_cleanly(monkeypatch, caplog):
+    # Seen live on 2026-12-23: the camera drops us when the phone app opens.
+    async def no_forwarding(*a, **kw):
+        return None
+
+    monkeypatch.setattr(webrtc_client, "forward_video", no_forwarding)
+    monkeypatch.setattr(
+        webrtc_client, "_make_ice_config", lambda ticket: RTCConfiguration(iceServers=[])
+    )
+
+    async def go():
+        peers = []
+
+        async def camera(ws, *_):
+            await ws.send(json.dumps({"messageType": "PEER_IN", "senderClientId": CAMERA}))
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg["messageType"] != "SDP_OFFER":
+                    continue
+                offer = json.loads(base64.b64decode(msg["messagePayload"]))["sdp"]
+                ours, answer = await _camera_peer(offer)
+                other, foreign = await _camera_peer(offer)
+                peers.extend((ours, other))
+                await ws.send(json.dumps({"messageType": "SDP_ANSWER", "messagePayload": answer}))
+                while ours.connectionState != "connected":
+                    await asyncio.sleep(0.05)
+                await ws.send(json.dumps({"messageType": "SDP_ANSWER", "messagePayload": foreign}))
+
+        async with websockets.serve(camera, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            ticket = {
+                "signalServer": f"ws://127.0.0.1:{port}", "groupId": "g",
+                "role": "viewer", "id": VIEWER,
+            }
+            report = await asyncio.wait_for(
+                webrtc_client.connect_and_stream(ticket, "rtsp://unused", serial_number=CAMERA), 40
+            )
+            await asyncio.gather(*(p.close() for p in peers))
+            return report
+
+    with caplog.at_level(logging.WARNING):
+        report = asyncio.run(go())
+    assert report.connected is not None
+    assert report.end_reason == "another viewer took the camera"
+    assert "session id missing" in caplog.text
+    assert "Signaling error" not in caplog.text
+
+
+def test_report_says_server_dropped_us_before_the_camera(monkeypatch):
+    monkeypatch.setattr(
+        webrtc_client, "_make_ice_config", lambda ticket: RTCConfiguration(iceServers=[])
+    )
+
+    async def server_drops(ws, *_):
+        await asyncio.sleep(0.1)
+        ws.transport.abort()  # no close frame, like the real one
+
+    async def go():
+        async with websockets.serve(server_drops, "127.0.0.1", 0) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            ticket = {
+                "signalServer": f"ws://127.0.0.1:{port}", "groupId": "g",
+                "role": "viewer", "id": VIEWER,
+            }
+            return await asyncio.wait_for(
+                webrtc_client.connect_and_stream(ticket, "rtsp://unused", serial_number=CAMERA), 15
+            )
+
+    assert asyncio.run(go()).dropped_before_camera

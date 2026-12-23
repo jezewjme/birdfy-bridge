@@ -49,7 +49,7 @@ import _aioice_patches  # noqa: F401
 import _aiortc_media_patches
 from _rtp_forwarder import forward_video
 from _sdp_patches import apply_offer_patches, extract_trickle_candidates
-from _session_report import SessionReport
+from _session_report import TAKEN_OVER, SessionReport
 
 logger = logging.getLogger(__name__)
 
@@ -436,7 +436,7 @@ async def connect_and_stream(
             **_ws_header_kwargs({"User-Agent": "Mozilla/5.0 (compatible; birdfy-bridge/1.0)"}),
             ping_interval=ping_interval,
             ping_timeout=10,
-            close_timeout=5,
+            close_timeout=1,  # the server never answers our close, so this is pure wait
         ) as ws:
             logger.info("WebSocket connected to Addx signaling server")
             report.mark("signaling")
@@ -613,19 +613,26 @@ async def connect_and_stream(
                             "Ignoring repeated SDP_ANSWER (same ICE session, signaling state %s)",
                             pc.signalingState,
                         )
+                    elif sdp and pc.signalingState != "have-local-offer":
+                        # Not a repeat of ours: the camera answered another viewer, such
+                        # as the phone app, and we got a copy. The camera feeds one
+                        # viewer at a time and stops sending to us at this moment (seen
+                        # live 2026-12-23), so end the session. main() then waits before
+                        # taking the camera back.
+                        current = pc.remoteDescription
+                        echoed = msg.get("sessionId")
+                        logger.warning(
+                            "Another viewer took the camera (SDP_ANSWER ufrag %s, ours %s, "
+                            "session id %s) — is the phone app open?",
+                            _ice_ufrag(sdp),
+                            _ice_ufrag(current.sdp) if current else None,
+                            "missing" if not echoed
+                            else "ours" if echoed == session_id
+                            else "not ours",
+                        )
+                        report.end(TAKEN_OVER)
+                        break
                     elif sdp:
-                        if pc.signalingState != "have-local-offer":
-                            # Not a repeat of ours: a different ICE session (another
-                            # viewer on the account, or the camera restarted). Applying
-                            # it raises and ends this session, as before.
-                            current = pc.remoteDescription
-                            logger.warning(
-                                "SDP_ANSWER for a different ICE session (ufrag %s, ours %s) "
-                                "in signaling state %s — another viewer on this account?",
-                                _ice_ufrag(sdp),
-                                _ice_ufrag(current.sdp) if current else None,
-                                pc.signalingState,
-                            )
                         await pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type="answer")
                         )
