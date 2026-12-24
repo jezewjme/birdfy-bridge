@@ -235,15 +235,9 @@ async def run_once(mqtt: MqttControl | None = None) -> SessionReport | None:
         summary = device_state_summary(state)
         if mqtt is not None:
             mqtt.publish_state(summary)
-        batt = summary["battery_level"]
-        charging = summary["is_charging"]
-        batt_str = f"{batt}%" if batt is not None else "unknown"
-        charge_str = (
-            " (charging)" if charging == 1 else "" if charging == 0 else ""
-        )
         logger.info(
-            "Device state: online=%s awake=%s battery=%s%s",
-            summary["online"], summary["awake"], batt_str, charge_str,
+            "Device state: online=%s awake=%s battery=%s",
+            summary["online"], summary["awake"], _battery_str(summary),
         )
         logger.info("Camera: %s", device_info_line(state))
         # online is None when the field was missing/unparseable — only skip on a
@@ -438,6 +432,14 @@ def _set_off_sentinel(active: bool) -> None:
         logger.warning("Could not update off sentinel %s: %s", OFF_SENTINEL, e)
 
 
+def _battery_str(summary: dict) -> str:
+    """Battery level for log lines, e.g. '99% (charging)' or 'unknown'."""
+    batt = summary["battery_level"]
+    if batt is None:
+        return "unknown"
+    return f"{batt}%" + (" (charging)" if summary["is_charging"] == 1 else "")
+
+
 async def _publish_state_from_ticket(mqtt: MqttControl, ticket: dict) -> None:
     """Re-read device state with an existing ticket and publish to MQTT.
 
@@ -447,11 +449,9 @@ async def _publish_state_from_ticket(mqtt: MqttControl, ticket: dict) -> None:
     state = await select_single_device(ticket)
     summary = device_state_summary(state)
     mqtt.publish_state(summary)
-    batt = summary["battery_level"]
     logger.info(
         "[session] state poll: online=%s awake=%s battery=%s",
-        summary["online"], summary["awake"],
-        f"{batt}%" if batt is not None else "unknown",
+        summary["online"], summary["awake"], _battery_str(summary),
     )
 
 
@@ -494,10 +494,9 @@ async def poll_state_only(mqtt: MqttControl) -> bool:
         state = await select_single_device(ticket)
         summary = device_state_summary(state)
         mqtt.publish_state(summary)
-        batt = summary["battery_level"]
         logger.info(
             "[off] state poll: online=%s battery=%s",
-            summary["online"], f"{batt}%" if batt is not None else "unknown",
+            summary["online"], _battery_str(summary),
         )
         return True
     except Exception as e:  # noqa: BLE001
