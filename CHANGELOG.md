@@ -7,11 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-24
+
+The bridge now recovers on its own when the camera drops the connection, and shares
+the camera with the phone app instead of fighting it.
+
+### Fixed
+- Every connection attempt now sends a new `sessionId`, like the browser. It was
+  the fixed viewer id, so all offers looked like the same session. Related to #32,
+  but not shown to fix it: the camera can still leave an offer unanswered.
+- The answer and PEER_IN timers stop with their session instead of logging a false
+  "No SDP_ANSWER" during the next one.
+- A connection that stalls after the camera answers is dropped after 20 s. It used to
+  wait forever, until something restarted the container.
+- The camera feeds one viewer at a time. When another one, such as the phone app, takes
+  it, the bridge now logs that and waits 2 minutes before taking it back
+  (`BIRDFY_YIELD_SECONDS`). It used to fail with an `InvalidStateError` traceback and
+  reconnect at once, which froze the app.
+- If the signaling server drops a connection before the camera shows up, the bridge
+  retries once after 2 s. It used to wait up to 5 minutes, and was then dropped the
+  same way again (#32).
+- Closing a connection can take at most 10 s, so a stuck close can't hang the bridge.
+
 ### Changed
+- The image and CI use Python 3.15 (was 3.12), with websockets 17 and av 19.
+- When the cloud says the camera is online but it won't connect, the bridge retries at
+  least every 60 s for 15 minutes before backing off to 5 minutes (#32). Offline
+  cameras still wait 5 minutes.
 - `compose.yaml` now uses the published image `ghcr.io/jezewjme/birdfy-bridge:latest`
   instead of building from source (swap in `build: .` to build locally).
 - Docs brought up to date with 0.2.0: camera-clock timestamps, latency, audio gap
   fill, one bridge per account, MQTT settings in `.env.example`.
+
+### Added
+- Clearer INFO logging, with no account details in it: one summary line per attempt
+  (why it ended, how far it got, what the camera sent), how long `stoplive` took and
+  its result, camera firmware and Wi-Fi level, and a warning if the host was asleep.
 
 ## [0.2.0] — 2026-12-13
 
@@ -143,5 +174,7 @@ real Birdfy Feeder Bamboo for several weeks before publication.
 ### Not yet implemented
 - KVS WebRTC path for `onAddx: false` devices.
 
-[Unreleased]: https://github.com/jezewjme/birdfy-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jezewjme/birdfy-bridge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jezewjme/birdfy-bridge/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/jezewjme/birdfy-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jezewjme/birdfy-bridge/releases/tag/v0.1.0

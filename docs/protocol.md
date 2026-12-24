@@ -36,7 +36,7 @@ The dashed edges are the load-bearing oddities: the decoder is bypassed (it can'
 
 ## Session lifecycle (connect / backoff / mode)
 
-`main()` runs one camera session per loop iteration. A healthy session runs for many minutes; it ends when the camera sleeps, stops answering ICE keepalives (the bridge notices within ~30 s and reconnects), or starts a new session. The camera may re-send its SDP answer mid-session; the bridge ignores a repeat with the same ICE credentials. This is the control flow around each `run_once()`:
+`main()` runs one camera session per loop iteration. A healthy session runs for many minutes; it ends when the camera sleeps, stops answering ICE keepalives (the bridge notices within ~30 s and reconnects), or starts a new session. The camera may re-send its SDP answer mid-session; the bridge ignores a repeat with the same ICE credentials. An answer with other credentials is a copy of the camera's answer to another viewer, such as the phone app. The camera feeds one viewer at a time, so the bridge has lost it at that point. It waits `BIRDFY_YIELD_SECONDS` (default 120) before reconnecting, because reconnecting takes the camera from the other viewer. This is the control flow around each `run_once()`:
 
 ```mermaid
 flowchart TD
@@ -50,9 +50,9 @@ flowchart TD
     online -->|no / unknown| stream["connect_and_stream()<br/>WebRTC → RTSP"]
     stream --> race{stream ends<br/>or mode→off?}
     race -->|mode→off mid-session| teardown["cancel stream<br/>stop_live()"] --> start
-    race -->|stream ended| dur{lasted ≥ 60s?}
+    race -->|stream ended| dur{connected and<br/>lasted ≥ 60s?}
     dur -->|yes: real session| reset["reset backoff ladder<br/>reconnect in 2s"] --> start
-    dur -->|no: short/failed| ladder["step BACKOFF_SCHEDULE<br/>2→10→30→60→120→300s"] --> start
+    dur -->|no: short/failed| ladder["online: 2→10→30→60s, then 300s after 15 min<br/>otherwise: 2→10→30→60→120→300s"] --> start
 ```
 
 The 60-second bar distinguishes a real stream from a failed handshake, and the backoff ladder stops an offline camera from being polled every 2s (which would burn battery waking it). See [Operations](operations.md) and [The three modes](home-assistant.md#the-three-modes).

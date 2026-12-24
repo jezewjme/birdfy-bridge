@@ -75,10 +75,13 @@ import contextlib
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
+from _session_report import SessionReport, fmt_duration
 from birdfy_api import (
     DeviceOfflineError,
+    device_info_line,
     device_state_summary,
     get_addx_ticket,
     login_or_resume,
@@ -180,7 +183,9 @@ def _pick_device(devices: list) -> dict | None:
     return target
 
 
-async def run_once(mqtt: MqttControl | None = None):
+async def run_once(mqtt: MqttControl | None = None) -> SessionReport | None:
+    """Run one camera session. Returns its report, or None if it never got that far."""
+    report = None
     # Step 1+2: Authenticate (reusing a cached token if still valid) and fetch
     # the device list. login_or_resume avoids a fresh /users/login/v2 — and the
     # "new device logged in" email it triggers — when a cached token still works,
@@ -240,6 +245,7 @@ async def run_once(mqtt: MqttControl | None = None):
             "Device state: online=%s awake=%s battery=%s%s",
             summary["online"], summary["awake"], batt_str, charge_str,
         )
+        logger.info("Camera: %s", device_info_line(state))
         # online is None when the field was missing/unparseable — only skip on a
         # definite offline (online == 0), never on unknown, so a shape change in
         # the API can't silently stop us from ever connecting.
@@ -280,7 +286,9 @@ async def run_once(mqtt: MqttControl | None = None):
             # Surface any stream error/result (a clean end raises nothing; a
             # cancel from the off path is swallowed as an intentional teardown).
             with contextlib.suppress(asyncio.CancelledError):
-                await stream_task
+                report = await stream_task
+                if report is not None:
+                    report.online = summary["online"]
         finally:
             if off_task is not None and not off_task.done():
                 off_task.cancel()
@@ -291,8 +299,10 @@ async def run_once(mqtt: MqttControl | None = None):
                 with contextlib.suppress(asyncio.CancelledError):
                     await state_poller
             # Mirror the browser teardown so the cloud doesn't keep a stale
-            # session pinned to our (now-dead) traceId. Best-effort.
-            await stop_live(ticket)
+            # session pinned to our (now-dead) traceId. Best-effort. Not after a
+            # takeover: the camera is already serving someone else by then.
+            if report is None or not report.taken_over:
+                await stop_live(ticket)
     else:
         # Step 3b: KVS WebRTC path (not yet implemented)
         # The camera does not use Addx. It uses AWS Kinesis Video Streams.
@@ -308,6 +318,7 @@ async def run_once(mqtt: MqttControl | None = None):
             "KVS WebRTC (non-Addx) path not yet implemented. "
             "Only Addx devices (Birdfy Feeder Bamboo, Feeder, Cam) are currently supported."
         )
+    return report
 
 
 # A session that ran at least this long actually connected and streamed; anything
@@ -323,6 +334,55 @@ SESSION_OK_SECONDS = 60
 # returns, then a successful stream resets us to the bottom. Each poke also nudges
 # the cloud to wake a battery cam, so backing off protects the battery too.
 BACKOFF_SCHEDULE = (2, 10, 30, 60, 120, 300)
+
+# If the cloud says the camera is online but it won't connect, it often recovers
+# within minutes, and a long wait then turns a short outage into a long one (#32).
+# So hold at 60s for this long before moving to the 5-min cap. The cap still matters:
+# the cloud can call a dead camera online, and each try may wake a battery camera.
+ONLINE_RETRY_WINDOW = 900
+ONLINE_RETRY_CAP = 60
+
+# After a few minutes without a connection, the signaling server often drops the first
+# one about 2s in, before the camera shows up. In the #32 logs a retry right away got
+# through (5 of 5) and a retry 5 min later was dropped again (3 of 3). So follow such a
+# drop with one quick retry; if that is dropped too, the normal schedule applies.
+DROP_RETRY_DELAY = 2
+
+# The camera feeds one viewer at a time. When the phone app takes it, reconnecting
+# right away kicks the app off, so leave it alone for this long first. We can't see
+# when the other viewer leaves. Keep it under HEALTHCHECK_GRACE_SEC (300 s).
+YIELD_SECONDS = _env_int("BIRDFY_YIELD_SECONDS", 120)
+
+
+def _retry_delay(failures: int, failing_for: float, online: bool) -> int:
+    """Seconds to wait after `failures` earlier short sessions in a row."""
+    delay = BACKOFF_SCHEDULE[min(failures, len(BACKOFF_SCHEDULE) - 1)]
+    if online:
+        if failing_for < ONLINE_RETRY_WINDOW:
+            return min(delay, ONLINE_RETRY_CAP)
+        return BACKOFF_SCHEDULE[-1]
+    return delay
+
+
+# The process clock stops while the host sleeps but the wall clock doesn't, so a
+# jump between them means the host (or its Docker VM) was suspended.
+SLEEP_CHECK_SECONDS = 30
+SLEEP_WARN_SECONDS = 60
+
+
+async def _host_sleep_watch() -> None:
+    """Warn when the host was asleep, which otherwise looks like a dead stream."""
+    offset = time.time() - time.monotonic()
+    while True:
+        await asyncio.sleep(SLEEP_CHECK_SECONDS)
+        now = time.time() - time.monotonic()
+        if now - offset > SLEEP_WARN_SECONDS:
+            logger.warning(
+                "Clock jumped %s: the host was probably asleep, and the stream was "
+                "down for that time.",
+                fmt_duration(now - offset),
+            )
+        offset = now
 
 
 # In `off` mode, refresh the device state (battery/online/awake/charging) this
@@ -446,8 +506,15 @@ async def poll_state_only(mqtt: MqttControl) -> bool:
 
 
 async def main():
-    import time
+    # Keep a reference: asyncio only holds a weak one.
+    sleep_watch = asyncio.create_task(_host_sleep_watch())
+    try:
+        await _main_loop()
+    finally:
+        sleep_watch.cancel()
 
+
+async def _main_loop():
     mqtt = MqttControl(MqttConfig())
     # NB: we deliberately do NOT start() here. The MQTT task computes every topic
     # (and the HA discovery node id) from the device serial, which isn't known
@@ -458,6 +525,10 @@ async def main():
     # the task with the correct serial bound.
 
     consecutive_failures = 0
+    failing_since: float | None = None  # start of the current run of failures
+    quick_retry = False  # this attempt is the quick retry after a signaling drop
+    last_video: float | None = None
+    last_stream = "none yet"
     # Tracks whether the previous loop iteration was already in `off` mode, so the
     # first pass after *entering* off can do a prompt initial poll (correcting the
     # now-stale online/awake sensors) instead of waiting a full OFF_POLL_SECONDS.
@@ -526,8 +597,9 @@ async def main():
         was_off = False
 
         t_start = time.monotonic()
+        report = None
         try:
-            await run_once(mqtt)
+            report = await run_once(mqtt)
             logger.warning("Session ended cleanly — reconnecting")
         except DeviceOfflineError as e:
             # Camera reported online=0 before we even tried the handshake.
@@ -535,6 +607,8 @@ async def main():
             # stack trace. Back off at the cap (no point polling every 2s) and
             # leave the failure ladder alone; we never opened a WebRTC session.
             delay = BACKOFF_SCHEDULE[-1]
+            failing_since = None  # time offline doesn't use up the online retry window
+            quick_retry = False
             logger.info(
                 "%s — skipping handshake, re-checking in %ss ...", e, delay
             )
@@ -544,20 +618,57 @@ async def main():
             logger.error(f"Bridge error: {e}", exc_info=(log_level == "DEBUG"))
 
         elapsed = time.monotonic() - t_start
-        if elapsed >= SESSION_OK_SECONDS:
+        if report is not None:
+            since = "never" if last_video is None else fmt_duration(t_start - last_video) + " earlier"
+            logger.info(
+                "Attempt summary: %s | video before this attempt: %s | previous stream: %s",
+                report.describe(), since, last_stream,
+            )
+            last_video = report.last_video or last_video
+            if report.connected is not None and report.ended is not None:
+                last_stream = fmt_duration(report.ended - report.connected)
+            if report.taken_over:
+                # We were streaming, so this isn't a failure.
+                consecutive_failures = 0
+                failing_since = None
+                quick_retry = False
+                logger.info(
+                    f"Leaving the camera to the other viewer — reconnecting in {YIELD_SECONDS}s ..."
+                )
+                await mqtt.sleep_until_mode_change(YIELD_SECONDS)
+                continue
+        # A failed handshake plus a slow stoplive can pass 60s, so time alone isn't proof.
+        if elapsed >= SESSION_OK_SECONDS and (report is None or report.connected is not None):
             # Real session: the camera connected and streamed. Reset the ladder so
             # the next blip retries quickly.
             consecutive_failures = 0
+            failing_since = None
+            quick_retry = False
             delay = BACKOFF_SCHEDULE[0]
             logger.info(f"Session lasted {elapsed:.0f}s — reconnecting in {delay}s ...")
         else:
-            idx = min(consecutive_failures, len(BACKOFF_SCHEDULE) - 1)
-            delay = BACKOFF_SCHEDULE[idx]
+            if failing_since is None:
+                failing_since = t_start
+            online = report is not None and report.online == 1
+            if online and report.dropped_before_camera and not quick_retry:
+                # Doesn't count as a failure, so the schedule carries on where it was.
+                quick_retry = True
+                logger.info(
+                    f"Signaling dropped before the camera showed up — "
+                    f"retrying once in {DROP_RETRY_DELAY}s ..."
+                )
+                await mqtt.sleep_until_mode_change(DROP_RETRY_DELAY)
+                continue
+            quick_retry = False
+            delay = _retry_delay(
+                consecutive_failures, time.monotonic() - failing_since, online
+            )
             consecutive_failures += 1
             if delay >= BACKOFF_SCHEDULE[-1]:
                 logger.warning(
                     f"Camera unreachable ({consecutive_failures} consecutive short "
-                    f"sessions) — backing off {delay}s (camera likely offline/asleep)."
+                    f"sessions) — backing off {delay}s "
+                    + ("(cloud says it is online)." if online else "(camera likely offline/asleep).")
                 )
             else:
                 logger.info(

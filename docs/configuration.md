@@ -16,6 +16,7 @@ All configuration is via environment variables (set them in `.env` for the bundl
 | `NVS_UCID`       | No       | App client ID (default: `513774810c`) |
 | `NVS_UDID`       | No       | Stable device UUID for signing (auto-generated and persisted per-host if unset) |
 | `BIRDFY_STATE_DIR`         | No | Directory for the persisted UDID + cached auth token (default: home dir; `compose.yaml` sets `/data`, backed by a volume). See [Token persistence](#token-persistence). |
+| `BIRDFY_YIELD_SECONDS` | No | Seconds to wait before taking the camera back after another viewer, such as the phone app, takes it (default: `120`). The camera feeds one viewer at a time. Keep it under `HEALTHCHECK_GRACE_SEC` (300). |
 | `NVS_NO_TOKEN_CACHE`       | No | Set to disable token caching and always do a fresh login. |
 | `NVS_NO_TOKEN_REFRESH`     | No | Set to disable the `refreshToken`-based renewal on token expiry (falls straight back to a full login). |
 | `BIRDFY_AUDIO`             | No | `0` to disable PCMU audio passthrough (video-only). Default on. POSIX-only; auto-disables elsewhere. |

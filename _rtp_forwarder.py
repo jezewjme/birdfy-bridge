@@ -656,6 +656,7 @@ async def forward_video(
     rtsp_output: str,
     frame_timeout: float = 90.0,
     audio_receiver=None,
+    on_video=None,
 ) -> None:
     """Pump depayloaded H264 frames from `receiver` to ffmpeg → RTSP.
 
@@ -666,6 +667,8 @@ async def forward_video(
     audio track is tapped the same way as video and muxed into the RTSP output
     via a second ffmpeg input (-c:a copy). The video path is unchanged when no
     audio receiver is supplied or audio is disabled.
+
+    on_video: optional callback, called with no arguments for each video frame received.
     """
     # (frame bytes, camera RTP timestamp or None)
     queue: asyncio.Queue[tuple[bytes, int | None]] = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
@@ -679,6 +682,8 @@ async def forward_video(
         # put_nowait keeps us off the slow path; if backed up we drop.
         if not jf.data:
             return
+        if on_video is not None:
+            on_video()
         try:
             queue.put_nowait((jf.data, getattr(jf, "timestamp", None)))
         except asyncio.QueueFull:

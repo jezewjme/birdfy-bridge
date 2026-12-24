@@ -30,6 +30,7 @@ import logging
 import os
 import subprocess
 import tempfile
+import time
 import uuid
 
 import websockets
@@ -48,6 +49,7 @@ import _aioice_patches  # noqa: F401
 import _aiortc_media_patches
 from _rtp_forwarder import forward_video
 from _sdp_patches import apply_offer_patches, extract_trickle_candidates
+from _session_report import TAKEN_OVER, SessionReport
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +91,15 @@ def _ws_header_kwargs(headers: dict) -> dict:
 # Birdfy camera takes 30s+ to produce a first decodable frame even with PLIs;
 # during steady-state, gaps are <1s.
 FRAME_TIMEOUT = 90
+# How long to wait for the camera's SDP_ANSWER before retrying with a new ticket.
+ANSWER_TIMEOUT = 12
+# How long the connection may take after the answer. It normally takes under a
+# second; without a limit a stalled one waited forever.
+CONNECT_TIMEOUT = 20
+
+# Cap on tearing down the connection. aioice waits for its sockets to close with no
+# limit, and a test run got stuck there once, which would hang the bridge.
+CLOSE_TIMEOUT = 10
 DATA_CHANNEL_LABEL = os.getenv("BIRDFY_DC_LABEL", "webDataChannel")
 DATA_CHANNEL_PROTOCOL = os.getenv("BIRDFY_DC_PROTOCOL", "")
 _default_payloads = [
@@ -131,9 +142,12 @@ def _build_ws_url(ticket: dict) -> str:
     return url
 
 
-def _build_session_id(ticket: dict, a4x_user_id: str) -> str:
-    """Build sessionId: web-{userId}-{timestamp}"""
-    return f"web-{a4x_user_id}-{int(asyncio.get_event_loop().time() * 1000)}"
+def _build_session_id(viewer_id: str) -> str:
+    """Build a per-attempt sessionId: web-{viewerId}-{epoch ms}.
+
+    Same shape as my.birdfy.com, which uses a new value for every attempt.
+    """
+    return f"web-{viewer_id}-{int(time.time() * 1000)}"
 
 
 def _make_ice_config(ticket: dict) -> RTCConfiguration:
@@ -209,7 +223,7 @@ async def connect_and_stream(
     rtsp_output: str,
     a4x_user_id: str = "",
     serial_number: str = "",
-):
+) -> SessionReport:
     """
     Connect to the Addx WebRTC signaling server and stream to RTSP.
 
@@ -218,7 +232,10 @@ async def connect_and_stream(
         rtsp_output:    RTSP push URL (e.g. rtsp://go2rtc:8554/birdfy)
         a4x_user_id:    A4x user ID (from auth data or device node)
         serial_number:  Device serial number (for logging)
+
+    Returns a SessionReport saying how far the attempt got and why it ended.
     """
+    report = SessionReport()
     config = _make_ice_config(ticket)
     pc = RTCPeerConnection(configuration=config)
     # Background tasks tied to this session; cancelled in the finally below so
@@ -228,6 +245,7 @@ async def connect_and_stream(
     # at connectionState when a message arrives, and the camera sends almost none
     # after its answer, so without this a dead session could hang for minutes.
     pc_ended = asyncio.Event()
+    pc_connected = asyncio.Event()
     ffmpeg_state: dict = {"proc": None, "size": None}
 
     # Tell aiortc we want to receive video (and audio if camera sends it).
@@ -281,7 +299,9 @@ async def connect_and_stream(
     # sender_id must match ticket["id"] — that is how the signaling server identifies us.
     # (confirmed from PEER_IN recipientClientId matching ticket.id, not the Netvue userID)
     sender_id = str(ticket.get("id") or a4x_user_id or uuid.uuid4().hex[:8])
-    session_id = sender_id
+    # New for every attempt, like the browser. The viewer id above never changes, so
+    # reusing it here made every offer look like the same session (issue #32).
+    session_id = _build_session_id(sender_id)
     # recipient is the camera's addxSn (its master client ID)
     recipient_id = serial_number or ""
 
@@ -321,6 +341,7 @@ async def connect_and_stream(
                         rtsp_output,
                         frame_timeout=FRAME_TIMEOUT,
                         audio_receiver=audio_receiver,
+                        on_video=report.saw_video,
                     )
                 )
                 # Periodic re-NACK: aiortc requests a missing packet only once.
@@ -360,7 +381,11 @@ async def connect_and_stream(
             sctp_port,
             sctp_transport,
         )
+        if pc.connectionState == "connected":
+            report.mark("connected")
+            pc_connected.set()
         if pc.connectionState in ("failed", "closed"):
+            report.end(_pc_end_reason(pc, was_connected=report.connected is not None))
             pc_ended.set()
 
     @pc.on("iceconnectionstatechange")
@@ -415,9 +440,10 @@ async def connect_and_stream(
             **_ws_header_kwargs({"User-Agent": "Mozilla/5.0 (compatible; birdfy-bridge/1.0)"}),
             ping_interval=ping_interval,
             ping_timeout=10,
-            close_timeout=5,
+            close_timeout=1,  # the server never answers our close, so this is pure wait
         ) as ws:
             logger.info("WebSocket connected to Addx signaling server")
+            report.mark("signaling")
 
             # master_id is discovered from PEER_IN — camera sends this first
             master_id: list = [recipient_id]  # default; overwritten on PEER_IN
@@ -441,9 +467,28 @@ async def connect_and_stream(
                 # full reconnect with a new ticket. We mirror that: give it 12s, then
                 # close the WS so main() loops with a fresh ticket.
                 try:
-                    await asyncio.wait_for(answer_received.wait(), timeout=12)
+                    await asyncio.wait_for(answer_received.wait(), timeout=ANSWER_TIMEOUT)
                 except asyncio.TimeoutError:
-                    logger.warning("No SDP_ANSWER within 12s — closing WS to retry with fresh ticket")
+                    logger.warning(
+                        "No SDP_ANSWER within %ss — closing WS to retry with fresh ticket",
+                        ANSWER_TIMEOUT,
+                    )
+                    report.end(f"no answer within {ANSWER_TIMEOUT}s")
+                    await ws.close()
+                    return
+                try:
+                    await asyncio.wait_for(pc_connected.wait(), timeout=CONNECT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Camera answered but the connection was not up within %ss "
+                        "(ICE %s) — closing WS to retry with fresh ticket",
+                        CONNECT_TIMEOUT,
+                        pc.iceConnectionState,
+                    )
+                    report.end(
+                        f"answered but not connected within {CONNECT_TIMEOUT}s "
+                        f"(ICE {pc.iceConnectionState})"
+                    )
                     await ws.close()
 
             async def _pc_end_watchdog():
@@ -503,8 +548,10 @@ async def connect_and_stream(
                 except asyncio.CancelledError:
                     return
 
-            asyncio.ensure_future(_peer_in_watchdog())
-            asyncio.ensure_future(_answer_watchdog())
+            # Cancelled with the session, so a timer can't outlive it and log a
+            # false timeout during the next attempt.
+            session_tasks.append(asyncio.ensure_future(_peer_in_watchdog()))
+            session_tasks.append(asyncio.ensure_future(_answer_watchdog()))
             session_tasks.append(asyncio.ensure_future(_pc_end_watchdog()))
             heartbeat_task = asyncio.ensure_future(_ice_heartbeat())
 
@@ -517,6 +564,8 @@ async def connect_and_stream(
 
                 msg_type = msg.get("messageType") or msg.get("type") or msg.get("signal") or ""
                 logger.debug(f"WS [{msg_type}]: {raw[:300]}")
+                if offer_sent.is_set():
+                    report.messages[str(msg_type)[:24] or "untyped"] += 1
 
                 # Camera announces itself — send our SDP offer on the first PEER_IN.
                 # The camera may send a second PEER_IN later in the handshake; the
@@ -524,6 +573,7 @@ async def connect_and_stream(
                 # the same. Recovery from a broken handshake is driven by PEER_OUT
                 # or by the SDP_ANSWER timeout in main(), not by counting PEER_INs.
                 if msg_type == "PEER_IN":
+                    report.mark("peer_in")
                     payload_b64 = msg.get("messagePayload", "")
                     try:
                         peer_info = json.loads(base64.b64decode(payload_b64).decode())
@@ -567,23 +617,31 @@ async def connect_and_stream(
                             "Ignoring repeated SDP_ANSWER (same ICE session, signaling state %s)",
                             pc.signalingState,
                         )
+                    elif sdp and pc.signalingState != "have-local-offer":
+                        # Not a repeat of ours: the camera answered another viewer, such
+                        # as the phone app, and we got a copy. The camera feeds one
+                        # viewer at a time and stops sending to us at this moment (seen
+                        # live 2026-12-23), so end the session. main() then waits before
+                        # taking the camera back.
+                        current = pc.remoteDescription
+                        echoed = msg.get("sessionId")
+                        logger.warning(
+                            "Another viewer took the camera (SDP_ANSWER ufrag %s, ours %s, "
+                            "session id %s) — is the phone app open?",
+                            _ice_ufrag(sdp),
+                            _ice_ufrag(current.sdp) if current else None,
+                            "missing" if not echoed
+                            else "ours" if echoed == session_id
+                            else "not ours",
+                        )
+                        report.end(TAKEN_OVER)
+                        break
                     elif sdp:
-                        if pc.signalingState != "have-local-offer":
-                            # Not a repeat of ours: a different ICE session (another
-                            # viewer on the account, or the camera restarted). Applying
-                            # it raises and ends this session, as before.
-                            current = pc.remoteDescription
-                            logger.warning(
-                                "SDP_ANSWER for a different ICE session (ufrag %s, ours %s) "
-                                "in signaling state %s — another viewer on this account?",
-                                _ice_ufrag(sdp),
-                                _ice_ufrag(current.sdp) if current else None,
-                                pc.signalingState,
-                            )
                         await pc.setRemoteDescription(
                             RTCSessionDescription(sdp=sdp, type="answer")
                         )
                         answer_received.set()
+                        report.mark("answer")
                         logger.info("Remote SDP set (SDP_ANSWER received)")
                         # Log a one-line summary of negotiated video codec so we can
                         # see profile-level-id, packetization-mode, and whether the
@@ -636,6 +694,7 @@ async def connect_and_stream(
                 # Camera disconnected — break immediately so main() retries fast
                 if msg_type == "PEER_OUT":
                     logger.warning("PEER_OUT received — camera disconnected, retrying")
+                    report.end("camera left signaling (PEER_OUT)")
                     break
 
                 # Track connection state
@@ -647,9 +706,17 @@ async def connect_and_stream(
                     logger.warning(f"WebRTC ended: {pc.connectionState}")
                     break
 
+            # The loop also ends, without an exception, on a normal close.
+            report.end(f"signaling closed by the server (code {ws.close_code})")
+
     except websockets.exceptions.ConnectionClosed as e:
         logger.warning(f"WebSocket closed: {e}")
+        report.end(f"signaling dropped ({e})")
+    except asyncio.CancelledError:
+        report.end("stopped by the bridge")
+        raise
     except Exception as e:
+        report.end(f"error: {type(e).__name__}")
         logger.error(f"Signaling error: {e}", exc_info=True)
     finally:
         if heartbeat_task is not None:
@@ -662,7 +729,28 @@ async def connect_and_stream(
             if transceiver.kind == "video" and transceiver.receiver is not None:
                 _aiortc_media_patches.detach_periodic_renack(transceiver.receiver)
         _kill_ffmpeg(ffmpeg_state)
-        await pc.close()
+        try:
+            await asyncio.wait_for(pc.close(), CLOSE_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("Closing the connection took over %ss — moving on", CLOSE_TIMEOUT)
+    return report
+
+
+def _pc_end_reason(pc, *, was_connected: bool) -> str:
+    """Say why the peer connection ended: the camera went silent, or it was closed."""
+    if not was_connected:
+        return f"connection {pc.connectionState} before it was up"
+    try:
+        ice = pc.sctp.transport.transport._connection
+        # aioice clears this private task only when its keepalives go unanswered.
+        # Any other close leaves it set.
+        silent = ice._query_consent_task is None
+    except AttributeError:
+        return f"connection {pc.connectionState} (cause unknown)"
+    if silent:
+        return "camera went silent (keepalives unanswered)"
+    # Usually the camera hanging up, but losing our own socket looks the same.
+    return f"connection {pc.connectionState}, not a keepalive timeout (camera hung up, or local socket lost)"
 
 
 async def _stream_video(track, rtsp_output: str, state: dict, pc=None):

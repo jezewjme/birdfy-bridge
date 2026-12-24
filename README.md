@@ -8,9 +8,18 @@ An interoperability tool that converts a Birdfy / Netvue camera's WebRTC stream 
 
 **Working** — the Birdfy Feeder Bamboo streams reliably into Frigate over RTSP via the bundled MediaMTX, about 1–2 s behind live. The WebRTC handshake, keyframe recovery, and timestamp handling are all confirmed against live captures and multi-hour soak runs. Known rough edges are listed under [Limitations and caveats](docs/operations.md#limitations-and-caveats).
 
+## Don't watch in the Birdfy app at the same time
+
+**The bridge and the Birdfy app can't stream the camera at the same time on the same account.** Whichever connects last gets the video, and the other one freezes.
+
+When the app opens the live view, the bridge steps aside for 2 minutes (`BIRDFY_YIELD_SECONDS`), then takes the camera back. Your RTSP stream is down during that time, so Frigate records nothing. To watch in the app for longer, set the bridge's mode to `off` ([Home Assistant](docs/home-assistant.md)) or stop the container. To watch without interrupting anything, open the RTSP stream instead.
+
+For the same reason, run only one bridge per Birdfy account. More in [Limitations and caveats](docs/operations.md#limitations-and-caveats).
+
 ## Supported cameras
 
 - **Birdfy Feeder Bamboo** (confirmed)
+- **Birdfy Cam (original)** (confirmed by a user): the camera stops responding about every 2 hours, and the bridge reconnects on its own, usually within a minute or two ([#32](https://github.com/jezewjme/birdfy-bridge/issues/32)).
 - Other Addx-based Birdfy / Netvue cameras (`onAddx: true` in the device list) should work; please open an issue if you try one.
 - Newer KVS-based devices (`onAddx: false`) are not yet supported — see [Limitations and caveats](docs/operations.md#limitations-and-caveats).
 
