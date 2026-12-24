@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-24
+
+The bridge now recovers on its own when the camera drops the connection, and shares
+the camera with the phone app instead of fighting it.
+
 ### Fixed
 - Every connection attempt now sends a new `sessionId`, like the browser. It was
   the fixed viewer id, so all offers looked like the same session. Related to #32,
@@ -169,5 +174,7 @@ real Birdfy Feeder Bamboo for several weeks before publication.
 ### Not yet implemented
 - KVS WebRTC path for `onAddx: false` devices.
 
-[Unreleased]: https://github.com/jezewjme/birdfy-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jezewjme/birdfy-bridge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jezewjme/birdfy-bridge/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/jezewjme/birdfy-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jezewjme/birdfy-bridge/releases/tag/v0.1.0
